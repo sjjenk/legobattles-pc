@@ -503,6 +503,21 @@ void lb_overlay_vanilla_layout(int win_w, int win_h, int w0, int w1, int* top,
                                int* bot);
 int  lb_overlay_touch_rect(int* x, int* y, int* w, int* h);   /* 0 until published */
 
+// The window's CONTENT SCALE: device pixels per SDL WINDOW coordinate.
+//
+// A Retina display draws a 1024-point-wide window 2048 pixels wide, and the two
+// numbers name different spaces. SDL reports mouse events -- and ImGui works --
+// in window coordinates; SDL_GetRendererOutputSize() is in device pixels. The
+// frontend measures everything in window coordinates and lets
+// SDL_RenderSetScale() multiply the drawing, so the field's rect, the HUD's
+// anchors and the click mapping all share the mouse's space. It publishes the
+// ratio here once a frame (1.0 on a plain display and on a DPI-aware Windows
+// process; 2.0 on a Mac Retina panel) so anything that has to convert between
+// the two can do it in one place, and so a run's log says which it was.
+void lb_overlay_set_content_scale(float x, float y);
+float lb_content_scale_x(void);
+float lb_content_scale_y(void);
+
 // How many of the guest's columns the window is actually SHOWING.
 //
 // The enhanced layout covers rather than letterboxes: the 448-wide surface is

@@ -27,7 +27,17 @@ port/runner/
 `build.sh` copies `cmake/`, `recompiler/`, `runner/`, `vendor/` and `tools/`
 from upstream into `tree/`, drops this port's sources into `tree/runner/src/`,
 runs `apply_hooks.py` over the copy, and builds. `generated/` is 6.5 MB of BIOS
-banks and is pointed at in place with `NDS_GENERATED_DIR` rather than copied.
+banks and is pointed at in place with `NDSRECOMP`/`NDS_GENERATED_DIR` rather
+than copied.
+
+`build-macos.sh` has a second path. With no upstream checkout named it fetches
+this project's own release `*-runner-source.zip`, which is the tree as these
+hooks LEFT it, and such a tree cannot be re-hooked from here — the insertions
+whose anchors survive would land twice. So that path overlays this port's own
+`lb_*` sources and runs `apply_hooks.py --post-hook <tree>/runner`, which
+applies only the groups that anchor on text EARLIER hooks write (the macOS
+coordinate-space group today). A hook that anchors on upstream text needs the
+pinned upstream tree: point `NDSRECOMP=` at it and the full list runs.
 
 The runner's `CMakeLists.txt` reaches out to `../cmake`, `../generated`,
 `../recompiler`, `../tools` and `../vendor`, so all of those have to sit beside

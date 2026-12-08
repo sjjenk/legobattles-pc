@@ -13,6 +13,13 @@ docs/91, where a CMake glob that matched nothing cost eleven minutes of link
 time to diagnose.
 
     python apply_hooks.py <build-tree-runner-dir> <imgui-dir>
+    python apply_hooks.py --post-hook <build-tree-runner-dir>
+
+--post-hook is for a tree that is ALREADY the released, hooked one (the release
+runner-source zip, which is all a machine without the pinned ndsrecomp checkout
+has). Replaying the whole list over it would apply the insertions whose anchors
+survive a second time, so it runs only the group that anchors on text earlier
+hooks write: the macOS coordinate-space stanzas. See macos_coordinate_space_hooks.
 """
 
 from __future__ import annotations
@@ -147,6 +154,229 @@ def replace(path, old, new):
         fh.write(text.replace(old, new))
     _written.add(os.path.abspath(path))
     return True
+
+
+def replace_post(path, old, new):
+    """replace() for an ALREADY-HOOKED tree: if the hook's own result is already
+    in the file it landed, so say nothing and move on. Only for the groups that
+    anchor on text earlier hooks WRITE (--post-hook below); a from-scratch run
+    still uses replace(), which fails unless the anchor is there exactly once."""
+    with open(path, "r", encoding="utf-8", newline="") as fh:
+        text = fh.read()
+    if new in text:
+        return False
+    return replace(path, old, new)
+
+
+def macos_coordinate_space_hooks(fe, rep=replace):
+    """The macOS coordinate-space stanzas -- the 0zzzzzzzz-dpi group.
+
+    `rep` is replace() on a from-scratch run over an unhooked upstream tree.
+    --post-hook passes replace_post() instead, for a tree that is already the
+    released, hooked one -- the runner-source zip build-macos.sh fetches, which
+    is all a machine without the pinned ndsrecomp checkout has. These stanzas
+    anchor on text EARLIER stanzas write, so they are the only ones that can
+    land on such a tree; replaying the whole list over it would apply the
+    insertions whose anchors survive a SECOND time. Returns the labels.
+    """
+
+    # 0zzzzzzzz-dpi. ONE COORDINATE SPACE: SDL WINDOW COORDINATES (macOS).
+    #
+    # A Retina display draws a window with more pixels than the window has
+    # coordinates. Measured on the Mac this port was built for:
+    #
+    #   [sdl] display 0: 1800x1169 at 0,0 (primary)   <- Cocoa points
+    #   the window SDL_GetWindowSize() reports:      1024x384
+    #   [lb_geom] window=2048x768 ...                <- SDL_GetRendererOutputSize
+    #
+    # so the content scale -- device pixels per SDL window coordinate -- is 2.
+    # SDL delivers EVERY mouse event in window coordinates: SDL_mouse.c
+    # subtracts the renderer's logical size and DIVIDES by its scale before
+    # posting the event. ImGui lives in that space too. But the layout, the
+    # field's rect and therefore the touch mapping were measured in DEVICE
+    # pixels, so a click at the middle of the window arrived as gx=256, gy=96
+    # against a field rect 2048x768 wide, while the guest's 256x192 screen sits
+    # at 384,96 of the 1024x384 surface: the touch landed at native (-128, 0),
+    # LEFT of the DS's panel, and the clamp handed the cartridge its top-left
+    # corner. Only a click in the window's right-hand half could land inside the
+    # panel at all, and it landed at half the aimed distance -- while the
+    # overlay drew exactly under the cursor, because it never left window
+    # coordinates. That is the reported "no touch input on macOS". Measured
+    # after the fix on the same machine: window=1024x384 device=2048x768
+    # content=2.000 field=0,0 1024x384, and a click at 512,192 -- the middle of
+    # the window -- arrives as native 128,96, the middle of the DS's screen.
+    #
+    # It could not show on Windows, and this must not change it there: a
+    # DPI-aware process on a 1x display has a content scale of 1, the two sizes
+    # are equal, every quotient below is 1, and SDL_RenderSetScale(1, 1) is what
+    # the renderer already has.
+    #
+    # The fix is the shape SDL and the vendored ImGui backend are already built
+    # for: measure ONE space -- the window's coordinates -- everywhere, and let
+    # SDL_RenderSetScale() multiply the drawing. imgui_impl_sdlrenderer2.cpp
+    # reads SDL_RenderGetScale() and says so itself: "If the user has specified a
+    # scale factor to SDL_Renderer already, SDL will scale whatever we pass to
+    # SDL_RenderGeometryRaw() by that scale factor. In that case we don't want to
+    # be also scaling it ourselves here."
+    #
+    # Measured here first, port/_probe/lb_scale_probe.c, this machine's SDL
+    # 2.32.74 over the metal driver:
+    #   * a RenderCopy of dst 10,10 10x10 at scale 2 lands at DEVICE 20..40 -- a
+    #     destination rect written in window coordinates covers exactly the
+    #     pixels it covered before;
+    #   * inside a render TARGET the scale is NOT applied -- a fill at 2,2 2x2
+    #     stayed at 2..3 -- so the upscale passes (docs/382's prescale, docs/434's
+    #     hi-res picture) keep drawing in texture pixels, untouched.
+    #
+    # The pixel-scale SETTING keeps meaning device pixels per DS pixel, which is
+    # what the player zooms with, so the surface stays the same size in pixels
+    # and the picture is unchanged: the Retina panel buys sharpness, not zoom.
+    # The window (in coordinates) is divided by a scale with the content scale
+    # divided out of it, and the floors that are absolute -- one pixel per DS
+    # pixel -- take the same factor.
+    rep(fe,
+            "extern \"C\" int lb_v2_pan_keys(void);   /* lb_overlay.cpp, docs/506 */\n",
+            "extern \"C\" int lb_v2_pan_keys(void);   /* lb_overlay.cpp, docs/506 */\n"
+            "extern \"C\" void lb_overlay_set_content_scale(float x, float y);   /* lb_overlay.h */\n"
+            "\n"
+            "/* This frame's CONTENT SCALE: device pixels per SDL window coordinate.\n"
+            "   1.0 on a plain display -- and on Windows, where the process is DPI-aware\n"
+            "   and the two sizes are the same; 2.0 on a Mac Retina panel. The frontend\n"
+            "   measures ONE space, the window's coordinates, which is where SDL reports\n"
+            "   the mouse and where ImGui works; SDL_RenderSetScale() multiplies the\n"
+            "   drawing by this. Both branches of present_screens set it once a frame, so\n"
+            "   a window dragged onto a display of another scale follows. */\n"
+            "static float lb_scale_x = 1.0f, lb_scale_y = 1.0f;\n")
+
+    # Enhanced: measure the WINDOW, not the drawable.
+    rep(fe,
+            "            int win_w = 0, win_h = 0;\n"
+            "            SDL_GetRendererOutputSize(renderer, &win_w, &win_h);\n",
+            "            int win_w = 0, win_h = 0;\n"
+            "            SDL_GetWindowSize(presentation.windows[0], &win_w, &win_h);\n"
+            "            int lb_dev_w = 0, lb_dev_h = 0;\n"
+            "            SDL_GetRendererOutputSize(renderer, &lb_dev_w, &lb_dev_h);\n"
+            "            if (win_w <= 0 || win_h <= 0) { win_w = lb_dev_w; win_h = lb_dev_h; }\n"
+            "            lb_scale_x = (win_w > 0 && lb_dev_w > 0)\n"
+            "                           ? (float)lb_dev_w / (float)win_w : 1.0f;\n"
+            "            lb_scale_y = (win_h > 0 && lb_dev_h > 0)\n"
+            "                           ? (float)lb_dev_h / (float)win_h : 1.0f;\n"
+            "            /* One space from here down: the surface's destination, the\n"
+            "               field's rect published for the touch mapping, the theatre's\n"
+            "               strip and the HUD's visible edge are ALL window coordinates,\n"
+            "               and SDL multiplies them by this as it draws. Identity at 1. */\n"
+            "            SDL_RenderSetScale(renderer, lb_scale_x, lb_scale_y);\n"
+            "            lb_overlay_set_content_scale(lb_scale_x, lb_scale_y);\n")
+
+    rep(fe,
+            "            float lb_pscale = lb_setting_pixel_scale();\n",
+            "            /* The setting is DEVICE pixels per DS pixel, and the surface has\n"
+            "               to stay exactly the size in pixels it always was, so take the\n"
+            "               content scale out before dividing the window -- which is now in\n"
+            "               window coordinates -- by it. At a scale of 1 this is the line\n"
+            "               that was here. */\n"
+            "            float lb_pscale = lb_setting_pixel_scale() / lb_scale_x;\n")
+
+    rep(fe,
+            "                if (lb_pscale < 1.0f) lb_pscale = 1.0f;\n",
+            "                /* Never below one DEVICE pixel per DS pixel: the same floor\n"
+            "                   as before, counted in the smaller unit. */\n"
+            "                if (lb_pscale < 1.0f / lb_scale_x)\n"
+            "                    lb_pscale = 1.0f / lb_scale_x;\n")
+
+    rep(fe,
+            "                        const float lb_ceil =\n"
+            "                            lb_capscale > 1.0f ? lb_capscale : 1.0f;\n",
+            "                        const float lb_ceil =\n"
+            "                            lb_capscale > (1.0f / lb_scale_x)\n"
+            "                                ? lb_capscale : (1.0f / lb_scale_x);\n")
+
+    # Say what the frame was measured in, so a report of "clicks land in the
+    # wrong place" can be read off the log instead of a screenshot.
+    rep(fe,
+            "                        std::fprintf(stderr,\n"
+            "                            \"[lb_geom] t=%ums window=%dx%d \"\n"
+            "                            \"guest=%dx%d field=%d,%d %dx%d \"\n"
+            "                            \"scale=%.3f\\n\",\n"
+            "                            (unsigned)lb_now, win_w, win_h,\n"
+            "                            lb_gw, lb_ghh,\n"
+            "                            lb_only.x, lb_only.y, lb_only.w,\n"
+            "                            lb_only.h, (double)lb_s);\n",
+            "                        std::fprintf(stderr,\n"
+            "                            \"[lb_geom] t=%ums window=%dx%d \"\n"
+            "                            \"device=%dx%d content=%.3f \"\n"
+            "                            \"guest=%dx%d field=%d,%d %dx%d \"\n"
+            "                            \"scale=%.3f\\n\",\n"
+            "                            (unsigned)lb_now, win_w, win_h,\n"
+            "                            lb_dev_w, lb_dev_h, (double)lb_scale_x,\n"
+            "                            lb_gw, lb_ghh,\n"
+            "                            lb_only.x, lb_only.y, lb_only.w,\n"
+            "                            lb_only.h, (double)lb_s);\n")
+
+    # DS Vanilla: the same one space. lb_overlay_vanilla_layout() builds both
+    # screen rects AND the touch rect from what it is given, so handing it the
+    # window's coordinates keeps the drawing and the clicks together -- which is
+    # what its own comment has always claimed ("one coordinate space serves
+    # drawing and clicks").
+    rep(fe,
+            "            int lb_ww = 0, lb_wh = 0;\n"
+            "            SDL_GetRendererOutputSize(renderer, &lb_ww, &lb_wh);\n",
+            "            int lb_ww = 0, lb_wh = 0;\n"
+            "            SDL_GetWindowSize(presentation.windows[0], &lb_ww, &lb_wh);\n"
+            "            {\n"
+            "                int lb_dev_w = 0, lb_dev_h = 0;\n"
+            "                SDL_GetRendererOutputSize(renderer, &lb_dev_w, &lb_dev_h);\n"
+            "                if (lb_ww <= 0 || lb_wh <= 0) { lb_ww = lb_dev_w; lb_wh = lb_dev_h; }\n"
+            "                lb_scale_x = (lb_ww > 0 && lb_dev_w > 0)\n"
+            "                               ? (float)lb_dev_w / (float)lb_ww : 1.0f;\n"
+            "                lb_scale_y = (lb_wh > 0 && lb_dev_h > 0)\n"
+            "                               ? (float)lb_dev_h / (float)lb_wh : 1.0f;\n"
+            "                SDL_RenderSetScale(renderer, lb_scale_x, lb_scale_y);\n"
+            "                lb_overlay_set_content_scale(lb_scale_x, lb_scale_y);\n"
+            "            }\n")
+
+    # A REFUSED click is no longer silent.
+    rep(fe,
+            "            if (event.type == SDL_MOUSEBUTTONDOWN &&\n"
+            "                event.button.button == SDL_BUTTON_LEFT &&\n"
+            "                event.button.windowID == presentation.window_ids[1] &&\n"
+            "                lb_overlay_mouse_in_touch_area(  /* legobattles-decomp */\n"
+            "                    event.button.x, event.button.y,\n"
+            "                    bottom_content_left,\n"
+            "                    presentation.separate ? 1 : 0)) {\n",
+            "            /* legobattles-decomp: the field test hoisted out of the if so a\n"
+            "               REFUSED click can be named too. The macOS bug ACCEPTED every\n"
+            "               click and mis-measured it -- the field rect was in device\n"
+            "               pixels, twice the window the mouse arrives in -- and the only\n"
+            "               evidence was a game that never answered. LB_TOUCHLOG=1 prints\n"
+            "               what it makes of an ACCEPTED click already ([lb_map] in\n"
+            "               set_touch_from_mouse); this is its twin, and the pair\n"
+            "               answers \"the touch screen is dead\" and\n"
+            "               \"the click lands somewhere else\" without a debugger. */\n"
+            "            const int lb_in_field =\n"
+            "                (event.type == SDL_MOUSEBUTTONDOWN &&\n"
+            "                 event.button.button == SDL_BUTTON_LEFT &&\n"
+            "                 event.button.windowID == presentation.window_ids[1])\n"
+            "                    ? lb_overlay_mouse_in_touch_area(\n"
+            "                          event.button.x, event.button.y,\n"
+            "                          bottom_content_left,\n"
+            "                          presentation.separate ? 1 : 0)\n"
+            "                    : 0;\n"
+            "            if (event.type == SDL_MOUSEBUTTONDOWN &&\n"
+            "                event.button.button == SDL_BUTTON_LEFT &&\n"
+            "                event.button.windowID == presentation.window_ids[1]) {\n"
+            "                static const bool lb_touch_log =\n"
+            "                    std::getenv(\"LB_TOUCHLOG\") != nullptr;\n"
+            "                if (lb_touch_log)\n"
+            "                    std::fprintf(stderr,\n"
+            "                                 \"[lb_touch] window click %d,%d %s the field\\n\",\n"
+            "                                 event.button.x, event.button.y,\n"
+            "                                 lb_in_field ? \"IN\" : \"OFF\");\n"
+            "            }\n"
+            "            if (lb_in_field) {\n")
+
+    return ["frontend: one coordinate space -- SDL window coordinates, "
+            "not device pixels (macOS Retina)"]
 
 
 def apply(runner_dir, imgui_dir):
@@ -12483,6 +12713,9 @@ def apply(runner_dir, imgui_dir):
             "extern \"C\" int lb_v2_pan_keys(void);   /* lb_overlay.cpp, docs/506 */\n")
     done.append("frontend: a middle-drag holds the d-pad (docs/506)")
 
+    done.extend(macos_coordinate_space_hooks(
+        os.path.join(runner_dir, "src", "frontend.cpp")))
+
     # Last, once every patch has been written: hold the mtime of any file whose
     # patched CONTENT is unchanged since the previous build, so make does not
     # invalidate all 302 generated banks over a timestamp. See stamp_written().
@@ -12492,6 +12725,19 @@ def apply(runner_dir, imgui_dir):
 
 
 def main():
+    if len(sys.argv) == 3 and sys.argv[1] == "--post-hook":
+        runner_dir = sys.argv[2]
+        fe = os.path.join(runner_dir, "src", "frontend.cpp")
+        if not os.path.isfile(fe):
+            print("no %s" % fe, file=sys.stderr)
+            return 2
+        # Reported before the edit, so the line says what was found rather than
+        # what was hoped for.
+        with open(fe, "r", encoding="utf-8", newline="") as fh:
+            landed = "SDL_RenderSetScale(renderer, lb_scale_x, lb_scale_y);" in fh.read()
+        for step in macos_coordinate_space_hooks(fe, replace_post):
+            print("  %s  %s" % ("already" if landed else "hooked ", step))
+        return 0
     if len(sys.argv) != 3:
         print(__doc__)
         return 2

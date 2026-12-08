@@ -14828,6 +14828,36 @@ extern "C" void lb_overlay_set_field_rect(int x, int y, int w, int h,
     g_field_guest_h = guest_height > 0 ? guest_height : 192;
 }
 
+namespace {
+float g_content_scale_x = 1.0f, g_content_scale_y = 1.0f;
+}  // namespace
+
+// The window's content scale, published once a frame by frontend.cpp. See
+// lb_overlay.h: it is the ratio of device pixels to SDL window coordinates,
+// 2 on a Mac Retina panel and 1 everywhere else, and every coordinate the
+// frontend publishes -- the field's rect, the vanilla touch rect -- is in
+// window coordinates, which is where SDL delivers the mouse and where ImGui
+// already lives.
+//
+// Said out loud when it is not 1, and when it CHANGES -- dragging the window to
+// a second display is the one way this moves mid-run, and a click that lands
+// half-way across the screen afterwards wants to be able to say why.
+extern "C" void lb_overlay_set_content_scale(float x, float y) {
+    if (!(x > 0.0f) || !(y > 0.0f)) x = y = 1.0f;
+    if (x == g_content_scale_x && y == g_content_scale_y) return;
+    g_content_scale_x = x;
+    g_content_scale_y = y;
+    std::fprintf(stderr,
+                 "[lb_geom] content scale %.3f, %.3f: this display draws the window "
+                 "with more pixels than it has coordinates; the layout and the "
+                 "touch mapping measure coordinates, SDL scales the drawing\n",
+                 (double)x, (double)y);
+    std::fflush(stderr);
+}
+
+extern "C" float lb_content_scale_x(void) { return g_content_scale_x; }
+extern "C" float lb_content_scale_y(void) { return g_content_scale_y; }
+
 extern "C" int lb_overlay_field_rect(int* x, int* y, int* w, int* h,
                                      int* guest_width, int* guest_height) {
     if (g_field_w <= 0 || g_field_h <= 0) return 0;

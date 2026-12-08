@@ -387,6 +387,29 @@ if [ -n "$LB_RUNNER_TREE" ]; then
         cp -rp "$LB_RUNNER_TREE/." "$TREE/"
     fi
     echo "  copied the already-hooked runner tree"
+    # That tree is the runner as this port's hooks LEFT it, so nothing this port
+    # owns can reach a build through this path: not the lb_* sources, and not a
+    # hook newer than the release. Overlay the sources the port owns -- the same
+    # thing the from-scratch path below does -- and run the only hook group that
+    # anchors on text EARLIER hooks write, which is how a local edit to the
+    # frontend's presentation code compiles here without the pinned upstream
+    # checkout. Replaying every hook over an already-hooked tree is not
+    # available: the insertions whose anchors survive would land twice.
+    #
+    # Only the files that DIFFER from the release's are copied, and only those
+    # get a fresh mtime: make compares objects against source mtimes, and the
+    # zip's timestamps are older than the objects an earlier build left behind,
+    # which is how an unchanged 800 KB lb_overlay.cpp silently keeps a stale
+    # object and the link fails over a symbol that is plainly in the source.
+    for f in "$PORT"/runner/src/lb_*; do
+        b="$TREE/runner/src/$(basename "$f")"
+        if [ ! -f "$b" ] || ! cmp -s "$f" "$b"; then
+            cp -p "$f" "$b"
+            touch "$b"
+            echo "  overlaid $(basename "$f")"
+        fi
+    done
+    python3 "$PORT/runner/apply_hooks.py" --post-hook "$TREE/runner" | tail -3
 else
     for d in cmake recompiler runner vendor tools; do
         [ -d "$NDSRECOMP/$d" ] && cp -rp "$NDSRECOMP/$d" "$TREE/$d"
