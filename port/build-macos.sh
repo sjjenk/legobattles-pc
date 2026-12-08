@@ -546,6 +546,10 @@ patch("frontend.cpp",
 print("  %d CMake fix(es) applied" % changed)
 PY
 
+log "letting a host serve several remote machines (3-machine LAN play)"
+python3 "$PORT/runner/multi_peer.py" "$TREE/runner/src/wifi_net.cpp" \
+    || die "could not apply the multi-peer change (see port/runner/multi_peer.py)"
+
 log "enabling the local-wireless UDP transport (LAN) on macOS"
 # ndsrecomp fences its UDP transport for Windows only; without this the build
 # runs the game but cannot play multiplayer at all.

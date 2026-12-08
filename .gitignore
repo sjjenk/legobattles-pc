@@ -30,3 +30,6 @@ node_modules/
 
 # Rust test crate
 tests/target/
+
+# Captures from running the game are the game's art: never committed.
+screenshots/

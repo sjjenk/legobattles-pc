@@ -40,6 +40,17 @@ pub fn skip<T>(test: &str, why: &str) -> Option<T> {
     None
 }
 
+/// Slow tests (about a minute and a half each) run only with LB_SLOW=1.
+pub fn slow_enabled(test: &str) -> bool {
+    if std::env::var("LB_SLOW").map(|v| v == "1").unwrap_or(false) {
+        return true;
+    }
+    // Not routed through skip(): LB_REQUIRE means "inputs must exist", and a
+    // slow test that was simply not asked for is not a missing input.
+    eprintln!("SKIPPED {test}: slow test; set LB_SLOW=1 to run it");
+    false
+}
+
 pub fn runner() -> Option<PathBuf> {
     let name = if cfg!(windows) { "LegoBattles.exe" } else { "LegoBattles" };
     let p = env_path("LB_BIN").unwrap_or_else(|| repo_root().join("build").join(name));
