@@ -1,0 +1,10 @@
+[package]
+name = "lb-tests"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Headless tests for the LEGO Battles PC port (no window, no graphics). Runs the built runner in batch mode and the tools; skips what the machine does not have."
+license = "GPL-3.0-or-later"
+
+[dependencies]
+sha1 = "0.10"

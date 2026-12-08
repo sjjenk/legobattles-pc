@@ -10,6 +10,7 @@ port/generated/
 port/runner/tree/
 port/runner/build/
 .linux-build-deps/
+.macos-build-deps/
 build/
 dist/
 saves/
@@ -26,3 +27,6 @@ __pycache__/
 node_modules/
 .wrangler/
 .dev.vars
+
+# Rust test crate
+tests/target/
