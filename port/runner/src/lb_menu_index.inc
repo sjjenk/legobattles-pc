@@ -249,6 +249,7 @@
 {"Network", "Multiplayer", "Fetch a host's mod map I don't have", "Downloads a host's mod map you're missing from the community archive into mods/maps/_archive. Restart the game to use it."},
 {"Network", "Multiplayer", "Rejoin after loading the host's content", "When a host's custom units or maps arrive, the game resets to load them. On, it then walks back to the same lobby and joins it by itself. Off, you join again by hand."},
 {"Network", "Multiplayer", "Fast online link", "Keeps online matches at full speed. Every player needs the same setting. Applies the next time you host or join. Off uses the original DS wireless protocol."},
+{"Network", "Multiplayer", "Lobby size", "How many consoles a lobby you host offers seats to. Three is what the game was built for and what other players' builds expect: at three, nothing about a match changes, and a build without this never sees a lobby of another size. Four is ca"},
 {"Network", "Multiplayer", "Use the save's profile name", "Untick to use a different name online."},
 {"Network", "Multiplayer", "Player name", ""},
 {"Network", "Multiplayer", "Write this name into the save", "Renames the loaded profile. Saved next time you reach the main menu."},

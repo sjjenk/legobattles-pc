@@ -644,6 +644,17 @@ bool card_tint = false;
     bool fetch_maps = true;
     bool auto_rejoin = true;    // the lobby joined again after the reset that loads a host's content
     bool fast_link = true;      // docs/423: the host-level WH
+    // How many consoles a lobby THIS machine hosts will seat. Three is the
+    // default and the format every build agrees on: a three-console session
+    // puts the very same bytes on the wire it always did, and a build without
+    // this setting never sees a lobby of another size (lb_vwh.cpp's beacon
+    // hides it from them). Joining always plays at the HOST's count; what this
+    // decides is what your own lobby offers, and whether you can join a lobby
+    // that is another size. Four asks the link for four consoles; the
+    // cartridge's own lobby still stages and reads three shared blocks, so
+    // until those bounds are widened as well a fourth seat is carried over the
+    // link and not played (lb_vwh.cpp, THE STATION COUNT).
+    int  lobby_size = 3;
     int  master_port = 80;
     char player_name[32] = "Player";
     // The multiplayer player name is derived from the save file's name. On,
@@ -1211,6 +1222,8 @@ static std::string settings_text() {
                   g_set.auto_rejoin ? "true" : "false"); o += buf;
     std::snprintf(buf, sizeof buf, "  \"fast_link\": %s,\n",
                   g_set.fast_link ? "true" : "false"); o += buf;    // docs/423
+    std::snprintf(buf, sizeof buf, "  \"lobby_size\": %d,\n",
+                  g_set.lobby_size); o += buf;
     std::snprintf(buf, sizeof buf, "  \"master_port\": %d,\n",
                   g_set.master_port); o += buf;
     // docs/404: the Balance tab's values, "record:field=value,...".
@@ -1545,6 +1558,12 @@ extern "C" void lb_settings_load(void) {
     json_get_bool(s, "fetch_maps", &g_set.fetch_maps);       // docs/420
     json_get_bool(s, "auto_rejoin", &g_set.auto_rejoin);
     json_get_bool(s, "fast_link", &g_set.fast_link);         // docs/423
+    json_get_int(s, "lobby_size", &g_set.lobby_size);
+    // A file with anything else in it -- hand-edited, or written by a build
+    // that allowed a wider range than this one -- goes back to the default the
+    // player has never chosen.
+    if (g_set.lobby_size != 2 && g_set.lobby_size != 3 && g_set.lobby_size != 4)
+        g_set.lobby_size = 3;
     json_get_int(s, "master_port", &g_set.master_port);
     // docs/394: a file that still holds the OLD default (the local Python
     // server, which every build wrote before there was a public one) moves to
@@ -4683,6 +4702,28 @@ void tab_multiplayer() {
         help("Keeps online matches at full speed. Every player needs the same\n"
              "setting. Applies the next time you host or join.\n"
              "Off uses the original DS wireless protocol.");
+        // HOW MANY CONSOLES A LOBBY HOLDS. The game was built for three: its
+        // lobby loops, its staging of the shared blocks and its Continue test
+        // each count to three, and Play3PlayerMP is one of its achievement
+        // entries. The link carries a fourth now; the cartridge does not play
+        // one yet, so this says so instead of dressing an unfinished half of
+        // the change up as a working fourth seat.
+        {
+            const char* sizes[] = { "2 consoles", "3 consoles", "4 consoles" };
+            int idx = g_set.lobby_size == 2 ? 0
+                    : g_set.lobby_size == 4 ? 2 : 1;
+            if (ImGui::Combo("Lobby size", &idx, sizes, IM_ARRAYSIZE(sizes)))
+                g_set.lobby_size = idx + 2;
+            help("How many consoles a lobby you host offers seats to. Three is\n"
+                 "what the game was built for and what other players' builds\n"
+                 "expect: at three, nothing about a match changes, and a build\n"
+                 "without this never sees a lobby of another size. Four is\n"
+                 "carried over the link, but only builds with this setting can\n"
+                 "join such a lobby, and the game's own lobby still plays three\n"
+                 "consoles until that is widened too. Joining always plays at\n"
+                 "the host's number. Applies when you host or join.");
+            badge(UNSEEN);   // the fourth seat: carried, never yet played
+        }
     }
 
     ImGui::Separator();
@@ -15242,6 +15283,10 @@ extern "C" int lb_setting_swear_filter(void) {
 extern "C" int lb_setting_chat_toasts(void) { return g_set.chat_toasts ? 1 : 0; }
 extern "C" int lb_setting_fetch_maps(void) { return g_set.fetch_maps ? 1 : 0; }   // docs/420
 extern "C" int lb_setting_fast_link(void) { return g_set.fast_link ? 1 : 0; }     // docs/423
+// What the player asked a lobby they host to hold. lb_vwh.cpp clamps it again
+// against what its arrays and one datagram can carry, and a joiner plays at
+// its host's number whatever this says.
+extern "C" int lb_setting_lobby_size(void) { return g_set.lobby_size; }
 extern "C" int lb_setting_match_picture(void) { return g_set.match_picture ? 1 : 0; }   // docs/428
 // SG-0035: Action Replay. The hash of the enabled codes (0 when none), whether
 // they are in force here, and the per-frame run. OFFLINE ONLY for now: only the

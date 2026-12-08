@@ -199,3 +199,75 @@ fn a_listening_host_learns_several_remote_machines() {
         );
     }
 }
+
+/// The host-level wireless link's bytes, checked against what they have always
+/// been.
+///
+/// A lobby can now be asked to seat four consoles (Multiplayer > Lobby size),
+/// which makes the console count part of the link's layout: the dataset header,
+/// how many blocks ride, the accept's trailing byte. What must NEVER change is
+/// what a THREE-console session puts on the wire, because every build that has
+/// ever spoken this protocol reads exactly that. The checks live in lb_vwh.cpp,
+/// where the datagrams are built, and compare them with goldens written out by
+/// hand from the layout that predates the change; they also check that a
+/// four-console datagram differs in only the two places it may, and that a
+/// reader laid out for three is never handed an item laid out for four.
+///
+/// This test only turns the checks on (LB_VWH_SELFTEST=1), runs the runner long
+/// enough for its first frame, and fails when the verdict is not PASS.
+#[test]
+fn three_console_wire_bytes_are_unchanged() {
+    let t = "three_console_wire_bytes_are_unchanged";
+    let Some(bin) = runner().or_else(|| skip(t, "no built runner")) else { return };
+    let Some(rom) = eu_rom().or_else(|| skip(t, "no European ROM in build/rom")) else { return };
+
+    let dir = scratch("lan-wire-selftest");
+    let out = Command::new(&bin)
+        .current_dir(&dir)
+        .env("NDS_3D_RENDERER", "soft")
+        .env("SDL_VIDEODRIVER", "dummy")
+        .env("SDL_AUDIODRIVER", "dummy")
+        .env("LB_VWH_SELFTEST", "1")
+        .arg("dummy")
+        // Enough cycles to reach the first vblank, which is where the checks
+        // run; the runner exits on its own at the end of them.
+        .arg("60000000")
+        .arg("--rom")
+        .arg(&rom)
+        .arg("--config")
+        .arg(repo_root().join("port").join("game.toml"))
+        .args(["--boot", "direct"])
+        .arg("--save-path")
+        .arg(dir.join("t.sav"))
+        .args([
+            "--generated-firmware",
+            "--network",
+            "off",
+            "--local-wireless",
+            "on",
+            "--freebios",
+            "--rtc-host",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start the runner")
+        .wait_with_output()
+        .expect("wait for the runner");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let log = text(&out);
+    let said: Vec<&str> = log.lines().filter(|l| l.contains("selftest")).collect();
+    let failed: Vec<&&str> = said.iter().filter(|l| l.contains("FAIL")).collect();
+    assert!(
+        said.iter().any(|l| l.contains("selftest: PASS")),
+        "no passing wire self-test: LB_VWH_SELFTEST never reached lb_vwh.cpp, \
+         or a byte moved\n--- selftest lines ---\n{said:#?}\n--- log tail ---\n{}",
+        log.lines().rev().take(20).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n")
+    );
+    assert!(
+        failed.is_empty(),
+        "the wire self-test reported a failure: {failed:#?}\n--- selftest lines ---\n{said:#?}"
+    );
+}
+

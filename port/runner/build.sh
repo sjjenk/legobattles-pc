@@ -154,6 +154,19 @@ echo "== applying hooks =="
 python "$W/port/runner/apply_hooks.py" "$TREE/runner" "$IMGUI"
 
 echo
+echo "== local-wireless: let a host serve several remote machines =="
+# LocalMpTransport keeps ONE remote peer, so a listening host never sends
+# anything to a second machine. The transform is platform neutral (it uses only
+# calls the surrounding Winsock code already uses), and posix_sockets.py is
+# deliberately NOT run here: upstream's transport is Winsock-native on Windows.
+python "$W/port/runner/multi_peer.py" "$TREE/runner/src/wifi_net.cpp" \
+    || { echo "multi_peer.py FAILED"; exit 1; }
+# A transform that never RAN builds, links, and simply never plays: the docs/91
+# shape. Check the marker instead of trusting the exit code.
+grep -q 'LbTouchPeer' "$TREE/runner/src/wifi_net.cpp" \
+    || { echo "the assembled tree carries no multi-peer change"; exit 1; }
+
+echo
 echo "== configuring =="
 # NDS_BOOTSTRAP_FIRMWARE=ON is REQUIRED, not a preference.
 #

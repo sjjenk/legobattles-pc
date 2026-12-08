@@ -493,6 +493,25 @@ patch("lb_filedlg.cpp", 'extern "C" void lb_open_session_log(void) {}\n',
 print("  %d CMake fix(es) applied" % changed)
 PY
 
+log "letting a host serve several remote machines (LAN play)"
+python3 "$PORT/runner/multi_peer.py" "$TREE/runner/src/wifi_net.cpp" \
+    || die "could not apply the multi-peer change (see port/runner/multi_peer.py)"
+
+log "enabling the local-wireless UDP transport (LAN) on Linux"
+# ndsrecomp fences its UDP transport for Windows only; without this the build
+# runs the game but cannot play multiplayer at all.
+python3 "$PORT/runner/posix_sockets.py" "$TREE/runner/src/wifi_net.cpp" \
+    || die "could not enable the UDP transport (see port/runner/posix_sockets.py)"
+
+# Both transforms anchor on upstream text. A transform that never RAN looks
+# exactly like a build: it compiles, it links, and multiplayer quietly does
+# not work -- the docs/91 failure mode (a filter that matches nothing is
+# accepted in silence), so the assembled tree is checked for both markers.
+grep -q 'LbTouchPeer' "$TREE/runner/src/wifi_net.cpp" \
+    || die "the assembled tree carries no multi-peer change"
+grep -q 'LB_POSIX_SOCKETS' "$TREE/runner/src/wifi_net.cpp" \
+    || die "the assembled tree carries no POSIX socket transport"
+
 log "configuring the runner with the native toolchain"
 # Clang compiles the giant generated banks far faster than GCC. Use it when
 # available; LB_CC/LB_CXX override, and a stale cache with another compiler is

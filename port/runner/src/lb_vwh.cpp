@@ -36,6 +36,20 @@
 // answers ACCEPT with an AID and the first dataset the joiner shares, and the
 // joiner goes straight to DATASHARING.
 //
+// HOW MANY CONSOLES. A session's console count is a value, not a constant
+// (Session::stations): the host picks it (Multiplayer > Lobby size), a joiner
+// takes it from the host's ACCEPT, and everything that depends on it follows
+// from it -- the dataset header's width, how many blocks ride each dataset,
+// the seat a host will not hand out past, the payload size a listed lobby
+// claims. Three is what the cartridge is built for and what every build
+// already agrees on, so a three-console session's bytes are the bytes they
+// always were, byte for byte, and an older build is none the wiser about a
+// longer beacon or ACCEPT it cannot parse. A joiner that cannot parse it is
+// refused by the host rather than led into a match it would read wrong: the
+// CONNECT carries a one-byte "I count consoles" marker from a machine that
+// asked for a lobby of another size. See THE STATION COUNT below for what a
+// fourth seat needs on the guest side as well.
+//
 // LB_VWH=0 restores the radio: every override is then a pure tail call.
 
 #include "lb_overlay.h"
@@ -60,6 +74,7 @@ extern "C" {
 extern "C" bool lb_vwh_override_return(void);      /* lb_patches.cpp */
 extern "C" void nds_local_wireless_pump(void);      /* wifi_net.cpp, stanza -423 */
 extern "C" int lb_setting_fast_link(void);          /* lb_overlay.cpp */
+extern "C" int lb_setting_lobby_size(void);         /* lb_overlay.cpp */
 
 namespace {
 
@@ -91,7 +106,19 @@ constexpr uint32_t kGgid = 0x00800320u;
 enum { kStop = 0, kIdle = 1, kScanning = 2, kBusy = 3, kDataSharing = 5,
        kMeasured = 7, kConnectFail = 8, kError = 9 };
 
-constexpr int kStations = 3;
+// THE STATION COUNT. A session carries its own (g_s->stations) instead of a
+// constant: the host chooses it, a client takes it from the host's ACCEPT, and
+// a 3-console session sends byte-for-byte the datagrams it always sent. Three
+// is what the cartridge is built for -- its own loops over the shared blocks
+// are bounded by an immediate 3 (0x020F5900, 0x020F5948 and 0x020F5990 in the
+// per-station copy, 0x020F4E74 in the net task, 0x020F530C in the match start,
+// 0x020BA688 in the lobby's Continue test), it stages three 0x8C blocks at
+// 0x0215B9C0 and 0x0215BBC0, and Play3PlayerMP is one of its own achievement
+// entries (docs/97). More consoles than the cartridge loops over need those
+// guest bounds widened too; until they are, a console past the third is
+// carried on the wire and not played.
+constexpr int kFormatStations = 3;                    // what every build agrees on
+constexpr int kMinStations = 2, kMaxStations = 4;     // array bounds
 constexpr int kBlock = 0x8C;
 
 // ---- the session -----------------------------------------------------------
@@ -124,7 +151,7 @@ Block trim(const uint8_t* raw) {
 struct Dataset {
     uint32_t index = 0;
     uint8_t present = 0, members = 0;
-    Block block[kStations];
+    Block block[kMaxStations];        // the first g_s->stations are on the wire
 };
 
 // An item one side keeps resending until the other acknowledges it.
@@ -150,6 +177,7 @@ struct Seen {
     uint32_t id;
     uint8_t info[16];
     uint8_t open, members;
+    uint8_t stations = kFormatStations;   // the console count it advertises
     uint16_t tgid;
     unsigned long long at;
     bool dirty;              // heard since it was last written
@@ -160,16 +188,21 @@ struct Session {
     uint32_t origin = 0;            // this console's random id
     uint32_t host_id = 0;
     int aid = 0;
+    // Consoles in this session, host's choice; a client learns it from the
+    // host's ACCEPT. Everything about the layout -- the dataset header, how
+    // many blocks ride, what the guest's shared-memory sizes claim -- follows
+    // from it. 3 keeps every datagram byte-identical to the old one.
+    int stations = kFormatStations;
     int L = 0;
     uint32_t cursor = 0;            // next dataset to consume
     uint32_t next_send = 0;         // next slot this console gives a block
     uint8_t present_last = 0;       // present bits of the dataset last served
     uint8_t members_last = 1;
     // HOST
-    Block blk[kRing][kStations];
-    uint32_t have[kRing][kStations];        // slot + 1 when present
+    Block blk[kRing][kMaxStations];
+    uint32_t have[kRing][kMaxStations];        // slot + 1 when present
     uint8_t members = 1;
-    Member m[kStations];
+    Member m[kMaxStations];
     std::deque<Outgoing<Dataset>> committed;
     int waiting = 0;
     bool entry_open = true;
@@ -245,6 +278,33 @@ void fresh_session() {
     g_s->origin = origin_id();
 }
 
+// What this machine asks its lobbies to hold: Multiplayer > Lobby size, with
+// LB_VWH_STATIONS for the harness, clamped to what the arrays and one datagram
+// can carry. This is only an ASK. The host's count is what a session runs --
+// a client adopts it at ACCEPT -- and a client never adopts a count it cannot
+// parse, so an ask of 4 joining a 3-console host plays as three consoles.
+int stations_wanted() {
+    const int forced = env_int("LB_VWH_STATIONS", 0);
+    const int asked = forced > 0 ? forced : lb_setting_lobby_size();
+    if (asked < kMinStations) return kMinStations;
+    if (asked > kMaxStations) return kMaxStations;
+    return asked;
+}
+
+// The consoles in the session in hand. The arrays are kMaxStations wide; the
+// wire carries the first this many of them.
+inline int stations() { return g_s->stations; }
+
+// The widest dataset a session can send has to fit one datagram, because a
+// fragment lost on the internet loses the whole dataset. Four consoles of full
+// blocks is 9 (the LBV1 head) + 49 (a 10-byte entry per console, plus the two
+// words and the count) + 6 + 4 * 141 = 628 bytes of the 1100 budget. That
+// alone would carry seven consoles; the ceiling that actually binds is the
+// cartridge's own staging, so kMaxStations stays 4.
+static_assert((size_t)kMaxStations * (1 + (size_t)kBlock) +
+                  ((size_t)kMaxStations * 10u + 9u) + 6u <= kDatagramBudget,
+              "a full dataset for kMaxStations must fit one datagram");
+
 void set_state(uint32_t st) { bus_write_u32(kCtxState, st); }
 uint32_t state() { return bus_read_u32(kCtxState); }
 
@@ -309,7 +369,7 @@ void host_store(int a, uint32_t slot, const Block& k) {
 bool host_has(int a, uint32_t slot) { return g_s->have[ring(slot)][a] == slot + 1u; }
 
 bool host_ready(uint32_t r) {
-    for (int a = 1; a < kStations; ++a)
+    for (int a = 1; a < stations(); ++a)
         if (sharing(a, r) && !host_has(a, r)) return false;
     return true;
 }
@@ -319,7 +379,7 @@ Dataset host_commit(uint32_t r, const Block& mine) {
     Dataset d;
     d.index = r;
     d.members = g_s->members;
-    for (int a = 0; a < kStations; ++a)
+    for (int a = 0; a < stations(); ++a)
         if (sharing(a, r)) {
             d.present |= (uint8_t)(1u << a);
             d.block[a] = g_s->blk[ring(r)][a];
@@ -330,7 +390,7 @@ Dataset host_commit(uint32_t r, const Block& mine) {
 
 uint32_t host_oldest_needed() {
     uint32_t oldest = 0xFFFFFFFFu;
-    for (int a = 1; a < kStations; ++a)
+    for (int a = 1; a < stations(); ++a)
         if (member(a)) oldest = std::min(oldest, g_s->m[a].acked);
     return oldest;
 }
@@ -345,11 +405,11 @@ void host_send_datasets() {
     while (!g_s->committed.empty() && g_s->committed.front().index < oldest)
         g_s->committed.pop_front();
     int rtt = 40;
-    for (int a = 1; a < kStations; ++a)
+    for (int a = 1; a < stations(); ++a)
         if (member(a)) rtt = std::max(rtt, g_s->m[a].rtt_ms);
     auto start = [&]() {
         std::vector<uint8_t> d = head(kDatasets);
-        for (int a = 0; a < kStations; ++a) {
+        for (int a = 0; a < stations(); ++a) {
             put32(d, g_s->m[a].held);               // our ack of its blocks
             put16(d, std::min(g_s->m[a].waited_on, 0xFFFFu));
             put32(d, g_s->m[a].echo);
@@ -365,7 +425,7 @@ void host_send_datasets() {
     for (auto& o : g_s->committed) {
         if (!due(o, t, rtt)) continue;
         size_t size = 6;
-        for (int a = 0; a < kStations; ++a)
+        for (int a = 0; a < stations(); ++a)
             if (o.item.present & (1u << a)) size += 1u + o.item.block[a].len;
         if (d.size() + size > kDatagramBudget || n == 255) {
             d[count_at] = (uint8_t)n;
@@ -379,7 +439,7 @@ void host_send_datasets() {
         put32(d, o.item.index);
         d.push_back(o.item.present);
         d.push_back(o.item.members);
-        for (int a = 0; a < kStations; ++a)
+        for (int a = 0; a < stations(); ++a)
             if (o.item.present & (1u << a)) put_block(d, o.item.block[a]);
         o.sent_at = t;
         ++o.sends;
@@ -393,16 +453,32 @@ void host_send_datasets() {
     g_s->last_datasets = t;
 }
 
+// A beacon's bytes, apart from the 200 ms guard that keeps the host from
+// flooding, so the self-test below can ask for them directly.
+std::vector<uint8_t> beacon_payload() {
+    std::vector<uint8_t> d = head(kBeacon);
+    // A build that only knows three consoles reads the open byte and stops at
+    // the tgid, so a lobby of ANY OTHER size writes 0 there: an older build,
+    // which could not parse this session's datasets, does not list it at all.
+    // That is a clean refusal instead of a corrupted match. The lobby's real
+    // state and its console count ride in one byte PAST the end, which an
+    // older build never reads and this one reads only when it is there. A
+    // 3-console beacon stays byte for byte what it always was.
+    const bool extra = g_s->stations != kFormatStations;
+    d.push_back(extra ? (uint8_t)0 : (g_s->entry_open ? 1 : 0));
+    d.push_back(g_s->members);
+    d.insert(d.end(), g_s->info, g_s->info + 16);
+    put16(d, g_s->tgid);
+    if (extra)
+        d.push_back((uint8_t)(g_s->stations | (g_s->entry_open ? 0x10 : 0)));
+    return d;
+}
+
 void host_beacon() {
     const unsigned long long t = now_ms();
     if (t - g_s->last_beacon < 200ull) return;
     g_s->last_beacon = t;
-    std::vector<uint8_t> d = head(kBeacon);
-    d.push_back(g_s->entry_open ? 1 : 0);
-    d.push_back(g_s->members);
-    d.insert(d.end(), g_s->info, g_s->info + 16);
-    put16(d, g_s->tgid);
-    post(std::move(d));
+    post(beacon_payload());
 }
 
 void host_drop(int a, const char* why) {
@@ -414,15 +490,35 @@ void host_drop(int a, const char* why) {
 
 void host_receive(Kind k, uint32_t from, const uint8_t* p, int n) {
     int aid = -1;
-    for (int a = 1; a < kStations; ++a)
+    for (int a = 1; a < stations(); ++a)
         if (member(a) && g_s->m[a].origin == from) aid = a;
     if (k == kConnect && n >= 8) {
         if (get32(p) != g_s->origin) return;
         const uint32_t t0 = get32(p + 4);
+        // A joiner that does not say it reads a station-counted layout is a
+        // build that does not: it would take a fourth console's block for the
+        // start of the next dataset. Refuse it -- a wrong match is worse than a
+        // refused one. The join screen can only say "the host refused", so the
+        // reason goes in the host's log, where the person hosting can see it.
+        const bool joiner_counts = n >= 9 && p[8] != 0u;
+        if (g_s->stations != kFormatStations && !joiner_counts) {
+            log_line("host: refused a join from a build that cannot parse a "
+                     "%d-console lobby", g_s->stations);
+            std::vector<uint8_t> d = head(kRefuse);
+            put32(d, from);
+            post(std::move(d));
+            return;
+        }
         if (aid < 0 && g_s->entry_open)
-            for (int a = 1; a < kStations && aid < 0; ++a)
+            for (int a = 1; a < stations() && aid < 0; ++a)
                 if (!member(a)) aid = a;
         if (aid < 0) {
+            // Say so plainly: a join that simply never happens is the hardest
+            // thing here to debug. Either the entry is closed or every seat of
+            // a g_s->stations-console lobby is taken.
+            log_line("host: refused a join; entry %s, a %d-console lobby, "
+                     "members %02X", g_s->entry_open ? "open" : "closed",
+                     g_s->stations, g_s->members);
             std::vector<uint8_t> d = head(kRefuse);
             put32(d, from);
             post(std::move(d));
@@ -446,6 +542,12 @@ void host_receive(Kind k, uint32_t from, const uint8_t* p, int n) {
         put32(d, g_s->m[aid].first);
         put32(d, t0);
         put32(d, (uint32_t)g_s->step_us);
+        // The console count the joiner must parse every dataset with -- again
+        // only when it is not the three every build agrees on. Seventeen bytes
+        // stay exactly the seventeen bytes an older build reads, and a byte
+        // past them is one an older build never looks at.
+        if (g_s->stations != kFormatStations)
+            d.push_back((uint8_t)g_s->stations);
         post(std::move(d));
         return;
     }
@@ -474,6 +576,21 @@ void host_receive(Kind k, uint32_t from, const uint8_t* p, int n) {
     } else if (k == kBye) {
         host_drop(aid, "left");
     }
+}
+
+// A CONNECT's bytes, apart from the 250 ms resend guard, so the self-test below
+// can ask for them.
+std::vector<uint8_t> connect_payload() {
+    std::vector<uint8_t> d = head(kConnect);
+    put32(d, g_s->host_id);
+    put32(d, (uint32_t)now_ms());
+    // One byte, and only from a machine that asked for a lobby that is NOT
+    // three consoles: "my build reads a station-counted layout". A host running
+    // three consoles never sees it; a host running another size refuses a
+    // CONNECT without it. Either way the eight bytes every build has always
+    // read are the first eight bytes.
+    if (g_s->stations != kFormatStations) d.push_back(0x01u);
+    return d;
 }
 
 // ---- CLIENT ----------------------------------------------------------------
@@ -529,6 +646,23 @@ void client_receive(Kind k, uint32_t from, const uint8_t* p, int n) {
     if (k == kAccept && n >= 17 && get32(p) == g_s->origin && g_s->connecting) {
         g_s->connecting = false;
         g_s->aid = p[4];
+        // The host's console count rides one byte past the seventeen every
+        // build reads; no byte means three, which is what an older host runs.
+        // THE HOST'S count settles the layout of every dataset from here -- it
+        // is the host that sends them, and this machine's ask is only an ask.
+        // A count this build has no arrays for is a refusal, never a mis-parse.
+        g_s->stations = (n >= 18) ? (int)p[17] : kFormatStations;
+        if (g_s->stations < kMinStations || g_s->stations > kMaxStations) {
+            g_s->on = false;
+            set_state(kConnectFail);
+            log_line("client: the host is a %d-console lobby; this build parses "
+                     "up to %d", g_s->stations, kMaxStations);
+            return;
+        }
+        if (const int want = stations_wanted(); want != g_s->stations)
+            log_line("client: this machine asked for a %d-console lobby; the host "
+                     "runs %d, so the match plays as %d", want, g_s->stations,
+                     g_s->stations);
         g_s->cursor = get32(p + 5);
         g_s->rtt_ms = (int)(uint32_t)((uint32_t)now_ms() - get32(p + 9));
         const int step_us = std::clamp((int)get32(p + 13), 8000, 100000);
@@ -542,8 +676,9 @@ void client_receive(Kind k, uint32_t from, const uint8_t* p, int n) {
         bus_write_u16(kCtxAid, (uint16_t)g_s->aid);
         bus_write_u16(kCtxBitmap, 1u);
         set_state(kDataSharing);
-        log_line("client: AID %d, sharing from dataset %u; round trip %d ms, step "
-                 "%d us -> depth %d", g_s->aid, g_s->cursor, g_s->rtt_ms, step_us, g_s->L);
+        log_line("client: AID %d, sharing from dataset %u, %d consoles; round trip "
+                 "%d ms, step %d us -> depth %d", g_s->aid, g_s->cursor,
+                 g_s->stations, g_s->rtt_ms, step_us, g_s->L);
         client_send_blocks(true);
         return;
     }
@@ -555,7 +690,10 @@ void client_receive(Kind k, uint32_t from, const uint8_t* p, int n) {
         return;
     }
     if (k == kDatasets && !g_s->connecting) {
-        constexpr int kHead = kStations * 10 + 9;
+        // One 10-byte entry per console, then index / present / members /
+        // count. The count is the host's, learned at ACCEPT, so a session of
+        // any size parses its own layout; three keeps the old offset.
+        const int kHead = stations() * 10 + 9;
         if (n < kHead) return;
         const uint8_t* me = p + 10 * g_s->aid;
         const uint32_t has = get32(me);
@@ -581,7 +719,7 @@ void client_receive(Kind k, uint32_t from, const uint8_t* p, int n) {
             ds.present = p[at + 4];
             ds.members = p[at + 5];
             at += 6;
-            for (int a = 0; a < kStations; ++a)
+            for (int a = 0; a < stations(); ++a)
                 if ((ds.present & (1u << a)) && !get_block(p, n, at, ds.block[a])) return;
             if (ds.index < g_s->cursor || ds.index > g_s->cursor + 512u) continue;
             bool dup = false;
@@ -606,6 +744,19 @@ void scan_receive(uint32_t from, const uint8_t* p, int n) {
     s.members = p[1];
     std::memcpy(s.info, p + 2, 16);
     s.tgid = (uint16_t)get16(p + 18);
+    // PAST where a three-console build stops reading. A lobby of another size
+    // writes 0 into the open byte so an older build, which could not parse its
+    // datasets, does not list it at all, and puts its real open flag and its
+    // console count in this byte after the end. Reading it is what lets this
+    // build list such a host; a beacon of the old length never has one.
+    if (n >= 2 + 16 + 2 + 1) {
+        const uint8_t cap = p[2 + 16 + 2];
+        const int st = cap & 0x0F;
+        if (st >= kMinStations && st <= kMaxStations) {
+            s.stations = (uint8_t)st;
+            if (!s.open) s.open = (uint8_t)((cap >> 4) & 1);
+        }
+    }
     s.at = now_ms();
     s.dirty = true;
     for (auto& q : g_s->seen)
@@ -637,8 +788,12 @@ void write_host_entry(const Seen& s) {
     bss[0x49] = (uint8_t)(s.tgid >> 8);
     bss[0x4A] = 0x10;                                // userGameInfoLength
     bss[0x4B] = s.open ? 1 : 0;                      // attribute: entry open
-    bss[0x4C] = (uint8_t)(kStations * kBlock + 4);
-    bss[0x4D] = (uint8_t)((kStations * kBlock + 4) >> 8);
+    // The shared payload this lobby advertises: one block per console plus the
+    // WH header. Reported as the host offers it, which for three consoles is
+    // the 424 it always was. What the guest stages for it is the cartridge's
+    // own bound, widened separately.
+    bss[0x4C] = (uint8_t)(s.stations * kBlock + 4);
+    bss[0x4D] = (uint8_t)((s.stations * kBlock + 4) >> 8);
     bss[0x4E] = kBlock;
     std::memcpy(bss + 0x50, s.info, 16);             // the host's user info
     int slot = -1;
@@ -710,7 +865,7 @@ void tick_locked() {
     if (!g_s->on) return;
     if (g_s->host) {
         host_beacon();
-        for (int a = 1; a < kStations; ++a)
+        for (int a = 1; a < stations(); ++a)
             if (member(a) && silent_since(t, g_s->m[a].heard)) {
                 char tr[200];
                 traffic(tr, sizeof tr);
@@ -723,10 +878,7 @@ void tick_locked() {
     if (g_s->connecting) {
         if (t - g_s->connect_at > 250ull) {
             g_s->connect_at = t;
-            std::vector<uint8_t> d = head(kConnect);
-            put32(d, g_s->host_id);
-            put32(d, (uint32_t)t);
-            post(std::move(d));
+            post(connect_payload());
         }
         if (silent_since(t, g_s->heard)) {
             g_s->connecting = false;
@@ -824,7 +976,22 @@ extern "C" void lb_vwh_incoming(const unsigned char* buf, int len, unsigned int 
 }
 
 // Once a frame, from the vblank (lb_patches.cpp).
+extern "C" int lb_vwh_selftest(char* out, int cap);   // below
+
 extern "C" void lb_vwh_tick(void) {
+    // The wire self-test, ONCE, on the first frame: early enough that the game
+    // cannot have a session of its own to disturb, late enough that SDL's clock
+    // is running. LB_VWH_SELFTEST=1 turns it on; tests/tests/lan.rs fails the
+    // build when the verdict it logs is not PASS.
+    if (std::getenv("LB_VWH_SELFTEST")) {
+        static bool ran = false;
+        if (!ran) {
+            ran = true;
+            char msg[160];
+            lb_vwh_selftest(msg, (int)sizeof msg);
+            log_line("selftest: %s", msg);
+        }
+    }
     if (!vwh_on()) return;
     bool live;
     {
@@ -843,10 +1010,175 @@ extern "C" void lb_vwh_tick(void) {
 extern "C" int lb_vwh_status(char* out, int cap) {
     std::lock_guard<std::mutex> lk(g_mu);
     if (!g_s->on) return std::snprintf(out, (size_t)cap, "not sharing");
-    return std::snprintf(out, (size_t)cap, "%s AID %d, members %X, dataset %u, depth %d, "
+    return std::snprintf(out, (size_t)cap, "%s AID %d, %d consoles, members %X, "
+                         "dataset %u, depth %d, "
                          "round trip %d ms, waited %u of %u steps",
-                         g_s->host ? "host" : "client", g_s->aid, g_s->members, g_s->cursor,
+                         g_s->host ? "host" : "client", g_s->aid, g_s->stations,
+                         g_s->members, g_s->cursor,
                          g_s->L, g_s->rtt_ms, g_s->waits, g_s->steps);
+}
+
+// ---- a self-test of the wire (LB_VWH_SELFTEST=1) ---------------------------
+// The question a change like the station count cannot answer by reading the
+// code: does a three-console session still put the very same bytes on the
+// wire, and does a count other than three touch ONLY the places it must? So
+// build the datagrams here, where they are actually built, and compare them
+// with what they have always been. The goldens are written out by hand from
+// this file's own layout -- 4C 42 56 31 is "LBV1", then the kind, then the
+// session id -- and lb_overlay.cpp prints the verdict at startup, which
+// tests/tests/lan.rs turns into a build gate.
+extern "C" int lb_vwh_selftest(char* out, int cap) {
+    std::lock_guard<std::mutex> lk(g_mu);
+    int checks = 0, fails = 0;
+    auto check = [&](bool ok, const char* what) {
+        ++checks;
+        if (!ok) { ++fails; log_line("selftest: FAIL %s", what); }
+    };
+    auto take = [&]() {
+        std::vector<uint8_t> d;
+        if (!g_out.empty()) { d = std::move(g_out.front()); g_out.pop_front(); }
+        return d;
+    };
+    // A host session with known contents, so the goldens are constants.
+    auto host_session = [&](int st) {
+        g_origin = 0x11223344u;          // origin_id() hands this back
+        fresh_session();
+        g_s->on = true;
+        g_s->host = true;
+        g_s->host_id = g_origin;
+        g_s->stations = st;
+        g_s->tgid = 0x3412;
+        for (int i = 0; i < 16; ++i) g_s->info[i] = (uint8_t)('A' + i);
+        g_out.clear();
+    };
+
+    // 1. THE THREE-CONSOLE BEACON: 29 bytes (a 9-byte LBV1 head, then open,
+    // members, the host's 16 info bytes and its tgid), and the same 29 bytes.
+    host_session(kFormatStations);
+    const std::vector<uint8_t> b = beacon_payload();
+    static const uint8_t kBeacon3[29] = {
+        0x4C, 0x42, 0x56, 0x31, 0x01,             // "LBV1", beacon
+        0x44, 0x33, 0x22, 0x11,                   // the session id
+        0x01,                                     // entry open
+        0x01,                                     // members: the host alone
+        'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L', 'M', 'N',
+        'O', 'P',                                 // the host's 16 info bytes
+        0x12, 0x34,                               // the game's tgid
+    };
+    check(b.size() == sizeof kBeacon3, "a three-console beacon is 29 bytes");
+    check(b.size() == sizeof kBeacon3 &&
+              std::memcmp(b.data(), kBeacon3, sizeof kBeacon3) == 0,
+          "a three-console beacon is byte for byte the beacon it always was");
+
+    // 2. A FOUR-CONSOLE BEACON: those same bytes except the open byte, which a
+    // build that could not parse this lobby reads as "closed", plus one byte
+    // after the end such a build never reaches.
+    host_session(4);
+    const std::vector<uint8_t> c = beacon_payload();
+    check(c.size() == sizeof kBeacon3 + 1, "a four-console beacon is one byte longer");
+    bool only_those_two = c.size() == sizeof kBeacon3 + 1 && c[9] == 0u &&
+                          c[sizeof kBeacon3] == 0x14u;      // count 4, open
+    for (size_t i = 10; only_those_two && i < sizeof kBeacon3; ++i)
+        only_those_two &= c[i] == kBeacon3[i];
+    check(only_those_two,
+          "a four-console beacon changes only the open byte and appends its count");
+
+    // 3. WHAT A SCANNER MAKES OF EACH.
+    host_session(kFormatStations);
+    g_s->scanning = true;
+    scan_receive(0xAAAA0001u, b.data() + 9, (int)b.size() - 9);
+    scan_receive(0xAAAA0002u, c.data() + 9, (int)c.size() - 9);
+    check(g_s->seen.size() == 2, "a scanner lists both hosts");
+    check(g_s->seen.size() == 2 && g_s->seen[0].stations == kFormatStations &&
+              g_s->seen[0].open,
+          "the 29-byte beacon reads as three consoles, open");
+    check(g_s->seen.size() == 2 && g_s->seen[1].stations == 4 &&
+              g_s->seen[1].open,
+          "the 30-byte beacon reads as four consoles and open, even though the "
+          "byte an older build reads as 'entry open' says closed");
+
+    // 4. ACCEPT: 17 payload bytes, plus the count only when it is not three.
+    std::vector<uint8_t> cn;
+    put32(cn, 0x11223344u);               // the host's own id, which it checks
+    put32(cn, 0x55667788u);               // the joiner's timestamp
+    std::vector<uint8_t> cn4 = cn;
+    cn4.push_back(0x01);                  // a joiner that reads a counted layout
+    host_session(kFormatStations);
+    host_receive(kConnect, 0x22223333u, cn.data(), (int)cn.size());
+    const std::vector<uint8_t> a3 = take();
+    host_session(4);
+    host_receive(kConnect, 0x22223333u, cn4.data(), (int)cn4.size());
+    const std::vector<uint8_t> a4 = take();
+    check(a3.size() == 26, "a three-console ACCEPT is 26 bytes, as it always was");
+    check(a3.size() == 26 && a3[4] == (uint8_t)kAccept,
+          "and it is still an ACCEPT");
+    check(a4.size() == 27 && a4.back() == 4,
+          "a four-console ACCEPT carries its count past those 17 bytes");
+
+    // 5. THE DATASET HEADER: one 10-byte entry per console, so a fourth console
+    // moves where the items start by exactly ten bytes -- and a reader laid out
+    // for three must not find an item it was not laid out for.
+    auto datasets_payload = [&](int st, uint32_t index) {
+        std::vector<uint8_t> p;
+        for (int a = 0; a < st; ++a) { put32(p, 0u); put16(p, 0u); put32(p, 0u); }
+        put32(p, 0u);                     // the host's cursor
+        put32(p, 16667u);                 // its step, microseconds
+        p.push_back(1);                   // one dataset follows
+        put32(p, index);
+        p.push_back(0x03);                // present: consoles 0 and 1
+        p.push_back(0x07);                // members
+        p.push_back(3);                   // console 0's block, 3 bytes
+        p.insert(p.end(), { 1, 2, 3 });
+        p.push_back(2);                   // console 1's block, 2 bytes
+        p.insert(p.end(), { 4, 5 });
+        return p;
+    };
+    auto parses = [&](int st, const std::vector<uint8_t>& p, uint32_t want) {
+        fresh_session();
+        g_s->on = true;
+        g_s->host_id = 0x22223333u;
+        g_s->stations = st;
+        g_s->aid = 1;
+        client_receive(kDatasets, 0x22223333u, p.data(), (int)p.size());
+        return g_s->inbox.size() == 1u && g_s->inbox.front().index == want &&
+               g_s->inbox.front().block[1].len == 2 &&
+               g_s->inbox.front().block[1].b[1] == 5;
+    };
+    check(parses(kFormatStations, datasets_payload(kFormatStations, 7u), 7u),
+          "a three-console dataset parses at three consoles");
+    check(parses(4, datasets_payload(4, 7u), 7u),
+          "a four-console dataset parses at four consoles");
+    check(!parses(kFormatStations, datasets_payload(4, 7u), 7u),
+          "a four-console dataset is not mistaken for a three-console one");
+
+    // 6. THE CONNECT: the eight payload bytes every build sends, plus one
+    // capability byte only from a machine that asked for a lobby that is not
+    // three consoles.
+    host_session(kFormatStations);
+    g_s->host_id = 0x22223333u;
+    const std::vector<uint8_t> q3 = connect_payload();
+    check(q3.size() == 9 + 8, "a default CONNECT is the 17 bytes it always was");
+    host_session(4);
+    g_s->host_id = 0x22223333u;
+    const std::vector<uint8_t> q4 = connect_payload();
+    check(q4.size() == 9 + 8 + 1 && q4.back() == 1,
+          "a four-console ask says so past those eight bytes");
+
+    // 7. And a host running such a lobby refuses a joiner that never said so --
+    // an older build, or this one with the setting left at three.
+    host_session(4);
+    host_receive(kConnect, 0x22223333u, cn.data(), (int)cn.size());
+    const std::vector<uint8_t> refused = take();
+    check(refused.size() == 9 + 4 && refused[4] == (uint8_t)kRefuse,
+          "a four-console host refuses a joiner that cannot parse its layout");
+
+    // Leave the session as a fresh one: this runs at startup, before the game
+    // has a session of its own.
+    g_out.clear();
+    fresh_session();
+    std::snprintf(out, (size_t)cap, "%s: %d checks, %d failed",
+                  fails ? "FAIL" : "PASS", checks, fails);
+    return fails;
 }
 
 // ---- the overrides (ARM, all of them) -------------------------------------
@@ -893,7 +1225,19 @@ extern "C" void vwh_parent_connect_override(void) {      // WH_ParentConnect(mod
         g_s->host = true;
         g_s->host_id = g_s->origin;
         g_s->tgid = (uint16_t)g_cpu.R[1];
-        log_line("host: data sharing as session %08X", g_s->origin);
+        // The host decides how many consoles its lobby holds; every joiner
+        // adopts that count at ACCEPT. Asking for more than three is the
+        // opt-in: at three, every byte of this session is what it always was.
+        g_s->stations = stations_wanted();
+        log_line("host: data sharing as session %08X, a %d-console lobby",
+                 g_s->origin, g_s->stations);
+        if (g_s->stations > kFormatStations)
+            // Not a warning about the wire -- the wire carries them -- but
+            // about the cartridge, which stages and reads three shared blocks.
+            // Until its lobby loops and staging are widened too, a console
+            // past the third is delivered and not played.
+            log_line("host: the cartridge shares three shared blocks; its "
+                     "staging and lobby bounds need widening for a 4th seat");
     }
     set_state(kDataSharing);
     g_cpu.R[0] = 1u;
@@ -950,6 +1294,10 @@ extern "C" void vwh_child_connect_override(void) {       // WH_ChildConnect(mode
         g_s->on = true;
         g_s->host_id = host;
         g_s->connecting = true;
+        // Provisional: it keeps the status line and anything parsed before the
+        // ACCEPT on a sane layout. The host's own count replaces it at ACCEPT,
+        // and that is the one that decides the session.
+        g_s->stations = stations_wanted();
         g_s->heard = now_ms();
         log_line("client: connecting to session %08X", host);
     }
@@ -1002,11 +1350,11 @@ extern "C" void vwh_step_override(void) {                // WH_StepDS(send)
                     have = true;
                     g_s->waiting = 0;
                 } else {
-                    for (int a = 1; a < kStations; ++a)
+                    for (int a = 1; a < stations(); ++a)
                         if (sharing(a, g_s->cursor) && !host_has(a, g_s->cursor))
                             ++g_s->m[a].waited_on;
                     if (++g_s->waiting > kStallKick) {
-                        for (int a = 1; a < kStations; ++a)
+                        for (int a = 1; a < stations(); ++a)
                             if (sharing(a, g_s->cursor) && !host_has(a, g_s->cursor))
                                 host_drop(a, "timed out");
                         g_s->waiting = 0;
@@ -1043,7 +1391,7 @@ extern "C" void vwh_step_override(void) {                // WH_StepDS(send)
                 }
             }
             if (have) {
-                for (int a = 0; a < kStations; ++a) {
+                for (int a = 0; a < stations(); ++a) {
                     const Block& b = ds.block[a];
                     for (int i = 0; i < kBlock; ++i)
                         bus_write_u8(kDataSet + (uint32_t)(a * kBlock + i),
@@ -1073,7 +1421,7 @@ extern "C" void vwh_shared_override(void) {              // WH_GetSharedDataAdr(
     uint32_t r = 0u;
     {
         std::lock_guard<std::mutex> lk(g_mu);
-        if (aid < (uint32_t)kStations && (g_s->present_last & (1u << aid)))
+        if (aid < (uint32_t)stations() && (g_s->present_last & (1u << aid)))
             r = kDataSet + aid * (uint32_t)kBlock;
     }
     g_cpu.R[0] = r;

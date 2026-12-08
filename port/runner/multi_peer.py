@@ -1,21 +1,26 @@
 #!/usr/bin/env python3
-"""Let a host reach more than one remote machine (3-machine LAN play).
+"""Let a host reach more than one remote machine (LAN play on several machines).
 
     python3 port/runner/multi_peer.py <assembled>/runner/src/wifi_net.cpp
 
 WHY. LocalMpTransport keeps ONE remote peer: a listening host learns the first
 foreign address that talks to it and sends only there. The game's host-level
-wireless (lb_vwh.cpp) already serves a host plus two clients, keyed by a random
-session id, so the limit is this transport: a second client on another machine
-is never sent anything, and no third machine can join.
+wireless (lb_vwh.cpp) serves a host plus its clients, keyed by a random session
+id, so the limit is this transport: a second client on another machine is never
+sent anything, and no third machine can join.
 
-WHAT. A listening host that already has a peer also remembers up to three more
+WHAT. A listening host that already has a peer also remembers up to four more
 remote addresses (any well-formed foreign datagram, the same rule the first
 peer is learned by), sends every datagram to them as well, and forgets one that
 has been silent for 30 s. The wire format is NOT touched: a datagram is
 byte-identical, so a build with this change and a build without it still talk
 (a Windows host without it simply serves one remote machine, as before).
 With one peer the behaviour is exactly the old one.
+
+FOUR, not three, so the transport is never the narrow part of a session: a
+4-console lobby needs the host to serve 3 remote machines, and the fourth slot
+is the headroom for a machine that has joined but not yet been seated. The
+lobby's own size is lb_vwh.cpp's station count, not this constant.
 
 Platform-neutral on purpose: the added code uses only calls the surrounding
 code already uses (sendto, sockaddr_in, htons, ntohs), inside the existing
@@ -34,7 +39,7 @@ MEMBERS = r'''    bool lb_peer_learned_ = false;
         std::chrono::steady_clock::time_point heard;
     };
     std::vector<LbExtraPeer> lb_extra_;
-    static constexpr size_t kLbMaxExtra = 3;
+    static constexpr size_t kLbMaxExtra = 4;
     void LbTouchPeer(const sockaddr_in& from) {
         if (!lb_listen_ || lb_peer_ip_ == 0u) return;   /* first peer: old path */
         const uint32_t ip = from.sin_addr.s_addr;

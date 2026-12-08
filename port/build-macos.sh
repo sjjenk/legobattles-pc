@@ -579,6 +579,14 @@ log "enabling the local-wireless UDP transport (LAN) on macOS"
 python3 "$PORT/runner/posix_sockets.py" "$TREE/runner/src/wifi_net.cpp" \
     || die "could not enable the UDP transport (see port/runner/posix_sockets.py)"
 
+# Both transforms anchor on upstream text, and a transform that never RAN
+# builds, links and simply never plays -- the docs/91 failure mode. Check the
+# markers in the assembled tree rather than trusting the exit codes.
+grep -q 'LbTouchPeer' "$TREE/runner/src/wifi_net.cpp" \
+    || die "the assembled tree carries no multi-peer change"
+grep -q 'LB_POSIX_SOCKETS' "$TREE/runner/src/wifi_net.cpp" \
+    || die "the assembled tree carries no POSIX socket transport"
+
 log "configuring the runner with the native toolchain"
 # Clang compiles the giant generated banks far faster than GCC. Use it when
 # available; LB_CC/LB_CXX override, and a stale cache with another compiler is
