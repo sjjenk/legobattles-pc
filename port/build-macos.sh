@@ -546,6 +546,12 @@ patch("frontend.cpp",
 print("  %d CMake fix(es) applied" % changed)
 PY
 
+log "enabling the local-wireless UDP transport (LAN) on macOS"
+# ndsrecomp fences its UDP transport for Windows only; without this the build
+# runs the game but cannot play multiplayer at all.
+python3 "$PORT/runner/posix_sockets.py" "$TREE/runner/src/wifi_net.cpp" \
+    || die "could not enable the UDP transport (see port/runner/posix_sockets.py)"
+
 log "configuring the runner with the native toolchain"
 # Clang compiles the giant generated banks far faster than GCC. Use it when
 # available; LB_CC/LB_CXX override, and a stale cache with another compiler is
