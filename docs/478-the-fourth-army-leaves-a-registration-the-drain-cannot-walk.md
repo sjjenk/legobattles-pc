@@ -21,7 +21,9 @@ Unrolled, with the routines lifted from `port/generated`:
 
 ```
 0x02000C10  the mission-load pump
-  0x020F693C  r7 = *0x02152034;  while (r7) FUN_0203d864(r7)      teardown loop
+  0x020F68AC  ldr r5,[pc,#0x2b4]      ; [0x020F6B6C] = 0x02158A58, the slot
+  0x020F692C  ldr r7,[r5]             ; the object, null-terminated list
+  0x020F693C  bl  0x0203d864          ; FUN_0203d864(r7)               teardown
     FUN_0203d864 (0x0203D864)                                    unregister-all
       0x0203D888  add r0,r5,#0x17c ; bl 0x020eeee0               pop one entry
       0x0203D890  cmps r0,#0 ; beq 0x0203d898                    only if non-empty
@@ -179,11 +181,16 @@ cyc 3.0 B, which is why the reproducing runs use `--fault-cycles 1500000000`.
   in the same boot answers at once with the same registers, which reads as a
   repeated hit and is in fact a corpse being re-read. One stop per boot. For a
   failure that lands on the Nth call, run past it and read the rings instead.
-- The bus watch ring is 512 events and `bus_debug_watch_copy` is
-  non-destructive. One `PtrArray::remove` over a large array writes hundreds of
-  words and evicts the whole interesting frame in ~400 guest cycles. Filter by
-  PC and by direction at process start (`LB_WATCH_PC`, `LB_WATCH_RW=w`); the
-  value filter `watch_val` is runtime-settable but the other two are not.
+- The bus watch ring holds **16,384** events (`kWatchSize`, `bus.cpp:251` — the
+  comment records that it "was 512, small enough to invent findings"), and
+  `bus_debug_watch_copy` is **non-destructive**: `g_watch_count` is never reset,
+  so repeated copies show an accumulating window, not a fresh one. The probe
+  copies at most `--watch-max` (the server caps it at 8,192) and defaults to 512
+  — that 512, not the ring, is what truncated an earlier pass. One
+  `PtrArray::remove` over a large array writes hundreds of words, so filter by
+  PC and direction at **process start** (`LB_WATCH_PC`, `LB_WATCH_RW=w`,
+  `LB_WATCH=lo:hi`); `watch_range`, `watch_val` and `watch_clear` are all
+  runtime commands (`debug_server.cpp:1476-1491`).
 - The ARM9 stack and heap live above `0x02400000` (`sp = 0x027E36B8`). A probe
   that bounds RAM at `0x02000000-0x02400000` calls the game's own stack
   unmapped — and `lb_patches.cpp`, `lb_cunits.cpp`, `lb_balance.cpp` and

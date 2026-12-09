@@ -527,16 +527,19 @@ bool card_tint = false;
     // computer players fight (lb_patches.cpp, apply_ai_spectate). Offline only.
     bool ai_spectate = false;
     // docs/414: more than one computer opponent in Free Play (1 = the game's
-    // own), the army of the second and third (0..5 a faction, 6 Custom,
-    // 7 Randomizer) and whether the computers team up against the player
-    // (lb_patches.cpp, the Start handler's carrier). Offline only.
+    // own), the army of the extras (0..5 a faction, 6 Custom, 7 Randomizer)
+    // and whether the computers team up against the player (lb_patches.cpp,
+    // the Start handler's carrier). Offline only. Index 0 is Computer Player 3
+    // (the seat the feature started with), index 1 Computer Player 4; the
+    // count runs 1..3, so index 1 only seats when index 0 does.
     int  ai_opponents = 1;
     int  ai_opp_army[2] = {2, 3};
     int  ai_opp_colour[2] = {0, 0};   // 0 automatic, else 1 + the colour list's index
     bool ai_opp_teams = false;
-    // SG-0033: the team Computer Player 3 fields when its army is Custom: a
+    // SG-0033: the team each extra computer fields when its army is Custom: a
     // Team Builder preset by name, or "" for the Enemy Team (as before).
     char ai_opp_team[48] = "";
+    char ai_opp_team2[48] = "";
     // SG-0115 (docs/495): one computer player in an online match, a host
     // rule: on, its army (0..5 a faction), colour (0 automatic, else 1 + the
     // colour index, 0 red .. 6 teal) and side (LB_CPUO_SIDE_*). Off by default.
@@ -962,6 +965,7 @@ static std::string settings_text() {
     json_put_str(o, "ar_codes", g_set.ar_codes, true);   // SG-0035
     json_put_str(o, "ar_sets", g_set.ar_sets, true);
     json_put_str(o, "ai_opp_team", g_set.ai_opp_team, true);
+    json_put_str(o, "ai_opp_team2", g_set.ai_opp_team2, true);   // Computer Player 4
     std::snprintf(buf, sizeof buf, "  \"gold_rush_target\": %d,\n  \"gold_rush_view\": %s,\n",
                   g_set.gold_rush_target, g_set.gold_rush_view ? "true" : "false"); o += buf;
     json_put_str(o, "team_save_cache", g_set.team_save_cache, true);
@@ -1393,6 +1397,7 @@ extern "C" void lb_settings_load(void) {
     json_get_str(s, "ar_codes", g_set.ar_codes, sizeof g_set.ar_codes);   // SG-0035
     json_get_str(s, "ar_sets", g_set.ar_sets, sizeof g_set.ar_sets);
     json_get_str(s, "ai_opp_team", g_set.ai_opp_team, sizeof g_set.ai_opp_team);
+    json_get_str(s, "ai_opp_team2", g_set.ai_opp_team2, sizeof g_set.ai_opp_team2);
     json_get_int(s, "gold_rush_target", &g_set.gold_rush_target);
     if (g_set.gold_rush_target < 0 || g_set.gold_rush_target > 1000000) g_set.gold_rush_target = 0;
     json_get_bool(s, "gold_rush_view", &g_set.gold_rush_view);
@@ -1482,7 +1487,7 @@ extern "C" void lb_settings_load(void) {
     json_get_ints(s, "ai_opp_colour", g_set.ai_opp_colour, 2);
     for (int& c : g_set.ai_opp_colour) if (c < 0 || c > 7) c = 0;
     if (g_set.ai_opponents < 1) g_set.ai_opponents = 1;
-    if (g_set.ai_opponents > 2) g_set.ai_opponents = 2;
+    if (g_set.ai_opponents > 3) g_set.ai_opponents = 3;   // four armies at most
     for (int& a : g_set.ai_opp_army) if (a < 0 || a > 7) a = 2;
     json_get_bool(s, "cpu_online", &g_set.cpu_online);          // SG-0115
     json_get_int(s, "cpu_online_army", &g_set.cpu_online_army);
@@ -5788,7 +5793,8 @@ void tab_team_builder() {
     // beside the armies, because the game's opponent screen has room for one
     // opponent only (a third row of faction and colour widgets would be new UI
     // records, as the Custom portraits were in docs/390).
-    guide("Add a second computer opponent to Free Play. Offline only.");
+    guide("Add computer players to Free Play. Offline only, and only on a map\n"
+          "with a start spot for every army.");
     {
         static const char* const kArmies[] = {"King", "Wizard", "Pirate", "Imperial",
                                               "Earth", "Alien", "Custom (Enemy Team)",
@@ -5796,7 +5802,26 @@ void tab_team_builder() {
         static const char* const kColours[] = {"Automatic", "Blue", "Red", "Green",
                                                "Yellow", "Purple", "Grey", "Teal"};
         const int n_colours = lb_teal_live() ? 8 : 7;   // docs/412: Teal only while on
-        if (g_set.ai_opp_colour[0] >= n_colours) g_set.ai_opp_colour[0] = 0;
+        for (int& c : g_set.ai_opp_colour) if (c >= n_colours) c = 0;
+        // One control per extra computer. Slot 0 is Computer Player 3 (the seat
+        // docs/414 shipped with) and slot 1 Computer Player 4 -- the second of
+        // the two extras the seating already carried, since ai_opp_army[1] and
+        // ai_opp_colour[1] have been packed and read since docs/414 and only
+        // ever held their defaults. The setting is a COUNT, so an extra is on
+        // only with the one before it: 1 = the game's own opponent, 2 = plus
+        // Player 3, 3 = plus Player 4. Each block is written out with its labels
+        // as literals rather than one loop over the slots: the menu's search
+        // index (tools/lb_menu_index.py) reads the labels out of this source,
+        // and a label built at run time would not be in it.
+        const auto shown_team = [](const char* team,
+                                   const std::vector<TeamPreset>& saved) {
+            const bool found = !team[0] ||
+                std::any_of(saved.begin(), saved.end(),
+                            [team](const TeamPreset& p) { return p.name == team; });
+            return !team[0] ? std::string("Enemy Team")
+                   : found ? std::string(team)
+                           : std::string(team) + " (deleted: Enemy Team)";
+        };
         ImGui::Text("Computer Player 3");
         bool on3 = g_set.ai_opponents >= 2;
         if (ImGui::Checkbox("On##ai3", &on3)) g_set.ai_opponents = on3 ? 2 : 1;
@@ -5809,23 +5834,19 @@ void tab_team_builder() {
         ImGui::Combo("Army##ai3", &g_set.ai_opp_army[0], kArmies, IM_ARRAYSIZE(kArmies));
         help("A faction's army, the Enemy Team below (Custom), or a new\n"
              "random army each match.");
-        // SG-0033: a Custom third player can field one of your saved teams,
-        // so the two computers can have different custom armies.
+        // SG-0033: a Custom extra can field one of your saved teams, so the
+        // computers can each have their own custom army.
         if (g_set.ai_opp_army[0] == 6) {
             const std::vector<TeamPreset> saved = presets_parse();
-            const bool found = !g_set.ai_opp_team[0] ||
-                std::any_of(saved.begin(), saved.end(), [](const TeamPreset& p) {
-                    return p.name == g_set.ai_opp_team; });
-            const std::string shown = !g_set.ai_opp_team[0] ? "Enemy Team"
-                                    : found ? std::string(g_set.ai_opp_team)
-                                            : std::string(g_set.ai_opp_team) + " (deleted: Enemy Team)";
+            const std::string shown = shown_team(g_set.ai_opp_team, saved);
             ImGui::SetNextItemWidth(180.0f * g_ui_scale);
             if (ImGui::BeginCombo("Team##ai3", shown.c_str())) {
-                if (ImGui::Selectable("Enemy Team", !g_set.ai_opp_team[0]))
+                if (ImGui::Selectable("Enemy Team##ai3t", !g_set.ai_opp_team[0]))
                     g_set.ai_opp_team[0] = '\0';
                 for (const TeamPreset& p : saved)
                     if (ImGui::Selectable((p.name + "##ai3t").c_str(), p.name == g_set.ai_opp_team))
-                        std::snprintf(g_set.ai_opp_team, sizeof g_set.ai_opp_team, "%s", p.name.c_str());
+                        std::snprintf(g_set.ai_opp_team, sizeof g_set.ai_opp_team,
+                                      "%s", p.name.c_str());
                 ImGui::EndCombo();
             }
             help("The Enemy Team, or one of your saved teams, so each computer\n"
@@ -5834,6 +5855,60 @@ void tab_team_builder() {
         ImGui::SetNextItemWidth(180.0f * g_ui_scale);
         ImGui::Combo("Colour##ai3", &g_set.ai_opp_colour[0], kColours, n_colours);
         help("If the colour is taken, or Automatic, it gets the first free one.");
+        ImGui::EndDisabled();
+
+        // The fourth army, the most a match's setup object holds. It needs the
+        // one above, since the setting counts the computer players. The seat is
+        // complete and is written; what fails is the LOAD, measured in
+        // lb_patches.cpp -- so seating a fourth army stays behind LB_AIOPP_FOUR.
+        const bool four_test = std::getenv("LB_AIOPP_FOUR") != nullptr;
+        ImGui::Text("Computer Player 4");
+        bool on4 = g_set.ai_opponents >= 3;
+        ImGui::BeginDisabled(!on3 || !four_test);   // next in line: no fourth without the third
+        if (ImGui::Checkbox("On##ai4", &on4)) g_set.ai_opponents = on4 ? 3 : 2;
+        help("A third computer opponent with its own base: four armies, the most\n"
+             "a match can hold. Needs Computer Player 3 on, and a map with four\n"
+             "start spots. Not working yet: four armies seats fine and the match\n"
+             "falls back to three when the level will not load. Applies when the\n"
+             "battle starts.");
+        badge(BLOCKED);   // four armies: seated and traced, but the load never comes up
+        if (!four_test)
+            ImGui::TextDisabled("A four-army match does not load yet: the fourth army is\n"
+                                "seated and its base appears, but the level stalls and the\n"
+                                "match falls back to three. Only LB_AIOPP_FOUR=1 seats it.");
+        else if (!on3)
+            ImGui::TextDisabled("Needs Computer Player 3 on first: the game seats its\n"
+                                "computer players in order, so this one is next in line.");
+        ImGui::BeginDisabled(!on4);
+        ImGui::SetNextItemWidth(180.0f * g_ui_scale);
+        ImGui::Combo("Army##ai4", &g_set.ai_opp_army[1], kArmies, IM_ARRAYSIZE(kArmies));
+        help("A faction's army, the Enemy Team below (Custom), or a new\n"
+             "random army each match.");
+        if (g_set.ai_opp_army[1] == 6) {
+            const std::vector<TeamPreset> saved = presets_parse();
+            const std::string shown = shown_team(g_set.ai_opp_team2, saved);
+            ImGui::SetNextItemWidth(180.0f * g_ui_scale);
+            if (ImGui::BeginCombo("Team##ai4", shown.c_str())) {
+                if (ImGui::Selectable("Enemy Team##ai4t", !g_set.ai_opp_team2[0]))
+                    g_set.ai_opp_team2[0] = '\0';
+                for (const TeamPreset& p : saved)
+                    if (ImGui::Selectable((p.name + "##ai4t").c_str(), p.name == g_set.ai_opp_team2))
+                        std::snprintf(g_set.ai_opp_team2, sizeof g_set.ai_opp_team2,
+                                      "%s", p.name.c_str());
+                ImGui::EndCombo();
+            }
+            help("The Enemy Team, or one of your saved teams. Two Custom armies at\n"
+                 "once is more than the game's faction objects hold: the second\n"
+                 "takes a random faction instead.");
+        }
+        ImGui::SetNextItemWidth(180.0f * g_ui_scale);
+        ImGui::Combo("Colour##ai4", &g_set.ai_opp_colour[1], kColours, n_colours);
+        help("If the colour is taken, or Automatic, it gets the first free one.");
+        ImGui::EndDisabled();
+        ImGui::EndDisabled();
+        // Both extras share these two: who the computers are allied with, and
+        // when they are not, who each one hunts.
+        ImGui::BeginDisabled(g_set.ai_opponents < 2);
         ImGui::Checkbox("Allied with the other computers##ai3", &g_set.ai_opp_teams);
         help("On: the computers team up against you. Off: free-for-all.");
         // SG-0051 (docs/457): free-for-all computers otherwise hunt only you.
@@ -16213,17 +16288,22 @@ extern "C" int lb_setting_ai_spectate(void) {
 }
 
 // docs/414: the extra computer opponents as one number (0 = the game's own
-// single opponent): bits 0-1 the extra opponents (0..2), bits 2-4 the second
-// opponent's army choice, bits 5-7 the third's (0..5 faction, 6 Custom,
-// 7 Randomizer), bit 8 the computers teaming up. LB_AI_OPPONENTS=<1..3>,
-// LB_AI_OPP_ARMY=<a>,<b> and LB_AI_OPP_TEAMS=0|1 force the parts. lb_patches.cpp
-// applies it only offline; recordings carry it as kind 17.
-// SG-0033: the saved team Computer Player 3 fields when its army is Custom;
-// 0 (the Enemy Team) when none is chosen or the preset no longer exists.
-// LB_AI_OPP_TEAM=<preset name> forces it (test aid).
-extern "C" int lb_setting_ai_opp_team(LbTeam* out) {
+// single opponent): bits 0-1 the extra opponents (0..2: four armies at most),
+// bits 2-4 the second extra's army choice, bits 5-7 the third's (0..5 faction,
+// 6 Custom, 7 Randomizer), bit 8 the computers teaming up, bits 9-11 and 12-14
+// the two extras' colours. LB_AI_OPPONENTS=<1..3>, LB_AI_OPP_ARMY=<a>,<b>,
+// LB_AI_OPP_COLOUR=<c>,<d> and LB_AI_OPP_TEAMS=0|1 force the parts.
+// lb_patches.cpp applies it only offline; recordings carry it as kind 17.
+// A recording made while two armies was the most has 0 or 1 in bits 0-1, and
+// every other field sits where it did, so old recordings decode unchanged.
+// SG-0033: the saved team an extra computer fields when its army is Custom
+// (slot 0 = Computer Player 3, slot 1 = Computer Player 4); 0 (the Enemy Team)
+// when none is chosen or the preset no longer exists.
+// LB_AI_OPP_TEAM=<preset name> forces it for every slot (test aid).
+extern "C" int lb_setting_ai_opp_team(int slot, LbTeam* out) {
     const char* env = std::getenv("LB_AI_OPP_TEAM");
-    const char* want = env && *env ? env : g_set.ai_opp_team;
+    const char* want = env && *env ? env
+                       : (slot == 1 ? g_set.ai_opp_team2 : g_set.ai_opp_team);
     if (!want[0] || !out) return 0;
     for (const TeamPreset& p : presets_parse())
         if (p.name == want) { *out = p.team; return 1; }
@@ -16243,23 +16323,27 @@ extern "C" int lb_setting_ai_opp_packed(void) {
     }
     int opp = n >= 1 ? n : g_set.ai_opponents;
     if (opp < 1) opp = 1;
-    if (opp > 2) opp = 2;   // three armies at most (docs/414)
+    if (opp > 3) opp = 3;   // four armies at most: the setup's seat count (docs/414)
     if (opp == 1) return 0;
     int x0 = a0 >= 0 ? a0 : g_set.ai_opp_army[0];
     int x1 = a1 >= 0 ? a1 : g_set.ai_opp_army[1];
     if (x0 < 0 || x0 > 7) x0 = 2;
     if (x1 < 0 || x1 > 7) x1 = 3;
     const int t = teams >= 0 ? teams : (g_set.ai_opp_teams ? 1 : 0);
-    static int col0 = -2;
-    if (col0 == -2) {   // LB_AI_OPP_COLOUR=<0..6>: the extra's colour (test aid)
-        col0 = -1;
-        if (const char* v = std::getenv("LB_AI_OPP_COLOUR")) col0 = std::atoi(v);
+    static int col0 = -2, col1 = -2;   // LB_AI_OPP_COLOUR=<c>[,<d>]: test aid
+    if (col0 == -2) {
+        col0 = col1 = -1;
+        if (const char* v = std::getenv("LB_AI_OPP_COLOUR")) {
+            col0 = std::atoi(v);
+            if (const char* c = std::strchr(v, ',')) col1 = std::atoi(c + 1);
+        }
     }
     int c0 = col0 >= 0 ? col0 : g_set.ai_opp_colour[0];
+    int c1 = col1 >= 0 ? col1 : g_set.ai_opp_colour[1];
     if (c0 < 0 || c0 > 7 || (c0 == 7 && !lb_teal_live())) c0 = 0;
-    // At most one extra whatever the source (file, env, recording): docs/414.
-    return (opp - 1) | (x0 << 2) | (x1 << 5) | (t << 8) | (c0 << 9) |
-           (g_set.ai_opp_colour[1] << 12);
+    if (c1 < 0 || c1 > 7 || (c1 == 7 && !lb_teal_live())) c1 = 0;
+    // Two extras at most whatever the source (file, env, recording): docs/414.
+    return (opp - 1) | (x0 << 2) | (x1 << 5) | (t << 8) | (c0 << 9) | (c1 << 12);
 }
 
 // SG-0115 (docs/495): the computer player a HOST seats in an online match,

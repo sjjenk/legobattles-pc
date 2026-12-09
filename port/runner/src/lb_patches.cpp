@@ -24061,10 +24061,24 @@ void aiopp_prepare_setup() {
         std::fflush(stderr);
     }
     int extra = packed & 3;
-    // THE ENGINE'S LIMIT: a fourth team stalls the load (stray writes, then a
-    // frozen emulator; two maps, The Pond and Omega Quadrant, with computers
-    // or not), where three teams run -- docs/414 "Built". So one extra.
-    if (extra > 1) extra = 1;
+    // TWO extras at most, and only as a test: the seat itself is fine -- the
+    // setup's record has four (0x84 = 132 bytes: four of each of faction, slot
+    // byte, id and colour, four names of 12), the handler fills seats 0 and 1
+    // and this writes 2 and 3, and the start-spot count is checked below. What
+    // does not work is the LOAD. Measured 2026-12-08 with LB_AI_OPPONENTS=3 on
+    // two maps (the stock The Pond, 4 starts, and the mod map "the forest
+    // mine"), with factions, with Custom + Randomizer, allied, and with or
+    // without the extras' names (LB_AIOPP_NONAME): every four-army match seats
+    // three computers, four teams and four start flags, then faults ~60 times
+    // in the game's own object construction (0x020F8AF8..0x020F8B98 reading and
+    // writing through a base pointer that holds data, not an object) and falls
+    // back out of the mission -- no AI ever acts, and no [lb_aiopp] census
+    // line is reached. The same map with ONE extra (three armies) loads, plays
+    // and is fault-free, so it is the fourth army, not the seating's missing
+    // fields: writing the one word the handler leaves unset for an empty seat
+    // (+0x50, 0x01010101 there, 0x84 in the game's own seat) changes nothing.
+    // LB_AIOPP_FOUR=1 seats the fourth anyway, to keep working on it.
+    if (extra > (std::getenv("LB_AIOPP_FOUR") ? 2 : 1)) extra = 1;
     if (!extra || !guest_ptr(setup)) return;
     {
         const uint32_t vt = bus_read_u32(setup);
@@ -24097,6 +24111,38 @@ void aiopp_prepare_setup() {
         return false;
     };
     uint32_t recs = (g_cpu.R[13] - 0x30u) & ~3u;   // 2 x 20 bytes, above the chain's frames
+    // The four seats as the Start handler left them: faction, slot byte, player
+    // id, the word at +0x50 and colour. Seats 0 and 1 are the game's own (the
+    // player and its opponent); 2 and 3 are what this writes. Printed with
+    // LB_AIOPP_DUMP. The game writes faction, slot byte, id and colour for all
+    // four seats but +0x50 only for its own two (0 and the player's faction), so
+    // an extra seats with the allocator's fill (0x01010101) there -- writing it
+    // (0, or the game's 0x84) was tried and changes nothing about the four-army
+    // load. LB_AIOPP_HEX adds the record itself.
+    const auto dump_seats = [&](const char* when) {
+        if (!std::getenv("LB_AIOPP_DUMP")) return;
+        std::fprintf(stderr, "[lb_aiopp] seats %s:", when);
+        for (uint32_t i = 0; i < 4u; ++i)
+            std::fprintf(stderr, " [%u fid %02X slot %u id %d w50 %d colour %u]", i,
+                         bus_read_u8(setup + 0x2Cu + 4u * i), bus_read_u8(setup + 0x3Cu + i),
+                         (int)bus_read_u32(setup + 0x40u + 4u * i),
+                         (int)bus_read_u32(setup + 0x50u + 4u * i),
+                         bus_read_u32(setup + 0xDCu + 4u * i));
+        std::fprintf(stderr, "\n");
+        // And the record itself around the seat arrays: faction 0x2C, slot byte
+        // 0x3C, id 0x40, the unknown word at 0x50, then 0x60/0x70/0x80/0x90, the
+        // names at 0xAC (4 x 12) and the colours at 0xDC. Seats 0 and 1 are the
+        // game's own, so what it writes there is what an extra seat should hold.
+        if (std::getenv("LB_AIOPP_HEX"))
+            for (uint32_t off = 0x28u; off < 0xF0u; off += 16u) {
+                std::fprintf(stderr, "[lb_aiopp]   +%02X:", off);
+                for (uint32_t w = 0; w < 4u; ++w)
+                    std::fprintf(stderr, " %08X", bus_read_u32(setup + off + 4u * w));
+                std::fprintf(stderr, "\n");
+            }
+        std::fflush(stderr);
+    };
+    dump_seats("as the Start handler left them");
     bool took_custom = false;
     const unsigned seed = lb_demo_pick_seed();
     for (int k = 0; k < extra; ++k) {
@@ -24124,7 +24170,7 @@ void aiopp_prepare_setup() {
             if (!(lb_demo_playing() && lb_demo_take_army(rec))) {
                 // SG-0033: Custom may be one of the player's saved teams.
                 LbTeam saved;
-                if (choice == 6 && lb_setting_ai_opp_team(&saved)) {
+                if (choice == 6 && lb_setting_ai_opp_team(k, &saved)) {
                     lb_teams_team_army(&saved, rec);
                     std::fprintf(stderr, "[lb_aiopp] opponent %d: a saved team\n", k + 2);
                 } else {
@@ -24179,6 +24225,7 @@ void aiopp_prepare_setup() {
                      "(object %08X), colour %u%s\n", idx, 2 + k, fid, fo, colour,
                      text ? "" : ", no name");
     }
+    dump_seats("after seating");
     g_opp_extra = extra;
     g_opp_teams = (packed >> 8) & 1;
     std::fprintf(stderr, "[lb_aiopp] colour lists: player sel %d of %d, opponent sel %d of %d:", psel, np, osel, no);
@@ -26379,7 +26426,10 @@ static const char* match_kind_text(char* buf, size_t cap) {
     if (lobby_joined()) return "online match (joined)";
     if (free_play_mission()) {
         const int packed = lb_ai_opp_live();
-        const int extra = packed & 3;
+        // What the seating actually put in the setup, not what was asked for:
+        // the start-spot count and the fourth army's gate both cut the count
+        // after the setting is read.
+        const int extra = g_opp_extra > 0 ? g_opp_extra : (packed & 3);
         std::snprintf(buf, cap, "Free Play, offline, %d computer opponent%s%s", 1 + extra,
                       extra ? "s" : "", lb_setting_ai_spectate() ? ", spectated (the computer plays the player's side)" : "");
         return buf;

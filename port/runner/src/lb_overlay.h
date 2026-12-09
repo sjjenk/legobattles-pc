@@ -821,7 +821,9 @@ void         lb_teams_portrait_tick(void);
 int          lb_teams_enemy_army(int choice, unsigned char rec[20]);
 // SG-0033: a given team's record, and Computer Player 3's chosen saved team.
 int          lb_teams_team_army(const LbTeam* team, unsigned char rec[20]);
-int          lb_setting_ai_opp_team(LbTeam* out);
+// The saved team an extra computer fields when its army is Custom: slot 0 is
+// Computer Player 3, slot 1 Computer Player 4. 0 means the Enemy Team.
+int          lb_setting_ai_opp_team(int slot, LbTeam* out);
 // Bans: this machine's list (a host's), what a host sent (a client's), and
 // the match-start substitution.
 void         lb_teams_set_bans(const unsigned char* bits, int nbytes);
