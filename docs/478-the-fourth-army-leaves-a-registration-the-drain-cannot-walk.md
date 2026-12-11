@@ -164,15 +164,12 @@ the live words at `0x020EF060-0x020EF080` after the load, against the pristine
 `EBFD768D E28DD004 E5840004 E8BD8018` above, says in one comparison whether the
 code really was overwritten.
 
-One attempt at that last comparison has already been wasted, so note why: with
-`--fault-cycles 300000000` the two runs (`code4`, `code3`) never got past the
-title screen — the ring's newest event was still at cyc 1,299,606,299, well
-before the load. Both prints of `0x020EF060..0x020EF120` are identical because
-both runs are sitting in the menu, not because the code survived. `--fault-only`
-skips the warp loop entirely (`lb_ai4_probe.py:223` runs before it); it
-reproduces at all only because `--save .../ai4-probe.sav` holds a saved
-mid-mission state, so the mission load replays at boot. That load starts around
-cyc 3.0 B, which is why the reproducing runs use `--fault-cycles 1500000000`.
+One attempt at that last comparison has already been wasted twice, so note how.
+`--fault-only` skips the *breakpoints*, not the route: without `--warp` the boot
+sits at the title screen, and with `--fault-cycles 300000000` it does not even
+get that far. The reproducing recipe is `--warp --fault-only --fault-cycles
+1500000000`. A `0x020EF060..0x020EF120` print taken from a title-screen boot
+matches the cartridge trivially and proves nothing.
 
 ## Harness traps found on the way
 
