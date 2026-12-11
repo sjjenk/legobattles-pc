@@ -3967,6 +3967,41 @@ constexpr uint32_t kAiMineScore  = 0x020881B0u;   // ARM: occupancy score of one
 constexpr uint32_t kAiQueueBuild = 0x02097374u;   // thumb: queue a build (planner, kind, site, prio)
 constexpr uint32_t kAiFinderLr   = 0x02092C0Du;   // the finder's call to kAiMineScore returns here
 
+// LB_AI_CENSUS: WHAT DOES EACH AI ACTUALLY ASK FOR?
+//
+// The queue call is the one door every army's planner goes through to make
+// anything -- (planner r0, kind r1, site r2, prio r3). Counting it per
+// (owner, kind) turns "nothing was built" into a question with an answer:
+// either the four-army match queues nothing at all, or it queues and the thing
+// it asked for never appears. docs/478 found four AI planners sitting at their
+// start caps (mine want 1, bridge cap 1, 0 failures) and nobody had looked at
+// whether they asked.
+//
+// tallies: since the last census tick, and since the boot. The observer only
+// runs when LB_AI_CENSUS registers it, so the shipped build never touches this.
+constexpr unsigned kAiCensusOwners = 8u, kAiCensusKinds = 64u;
+unsigned g_aiq_tick[kAiCensusOwners][kAiCensusKinds];    // since the last tick
+unsigned g_aiq_grand[kAiCensusOwners][kAiCensusKinds];   // since the boot
+
+// ...and whether the AI reached its DECISIONS at all. Every one of these is a
+// cartridge function the port already hooks, so counting them costs no new
+// patch. It separates two failures that look the same from outside: the AI's
+// planner pass never runs, versus the pass runs and its build request goes
+// nowhere. A four-army match with no request AND no decision-path hit is the
+// first, and the queue call is not where to look.
+enum { kAiLiveMineScore, kAiLiveTrainKind, kAiLiveUpgradePick,
+       kAiLiveSiteSearch, kAiLiveAiEvent, kAiLiveCount };
+const char* const kAiLiveName[kAiLiveCount] = {
+    "mine-score", "train-kind", "upgrade-pick", "site-search", "ai-event",
+};
+unsigned g_ailive_tick[kAiLiveCount], g_ailive_grand[kAiLiveCount];
+
+inline void ai_live_hit(unsigned which) {
+    if (which >= kAiLiveCount) return;
+    ++g_ailive_tick[which];
+    ++g_ailive_grand[which];
+}
+
 static int ai_census_every(void) {
     static const int every = [] {
         const char* v = std::getenv("LB_AI_CENSUS");
@@ -4002,6 +4037,7 @@ bool mine_point_taken(uint32_t x, uint32_t y) {
     return false;
 }
 void ai_mine_score_observer(void) {
+    if (ai_census_every() > 0) ai_live_hit(kAiLiveMineScore);
     if (g_cpu.R[14] == kAiFinderLr && lb_ai_more_mines_live()) {
         const uint32_t x = bus_read_u8(g_cpu.R[0] + 4u), y = bus_read_u8(g_cpu.R[0] + 5u);
         // R2 is the finder's own stack slot: DTCM, not main RAM, so it is not
@@ -4050,19 +4086,32 @@ void ai_mine_score_observer(void) {
 
 void ai_queue_build_observer(void) {
     const uint32_t kind = g_cpu.R[1];
-    if (ai_census_every() > 0 && (kind == 9u || kind == 0x11u)) {
-        // A queue call can be re-entered after a slice yield, so a repeated
-        // line with the same planner and site is not a second request.
+    if (ai_census_every() > 0) {
+        // Every kind, not just mines (9) and bridges (0x11): the point of the
+        // census is to learn what the vocabulary even is. A queue call can be
+        // re-entered after a slice yield, so a repeated line with the same
+        // planner and site is not a second request -- the tallies count calls,
+        // the per-line journal is capped.
+        const auto ram = [](uint32_t p) { return p >= 0x02000000u && p < 0x02400000u; };
+        const uint32_t pl = g_cpu.R[0];
+        const uint32_t site = g_cpu.R[2];
+        const unsigned owner = ram(pl) ? (unsigned)bus_read_u8(pl + 0x21u) : 0xFFu;
+        if (owner < kAiCensusOwners && kind < kAiCensusKinds) {
+            ++g_aiq_tick[owner][kind];
+            ++g_aiq_grand[owner][kind];
+        }
         static unsigned said = 0;
         if (said < 400u) {
             ++said;
-            const uint32_t pl = g_cpu.R[0];
+            const bool site_ok = ram(site) ||
+                                 (site >= 0x027C0000u && site < 0x02800000u);
             std::fprintf(stderr, "[lb_aicensus] build request: vb %u planner %08X "
-                         "owner %u kind %u site (%u,%u) prio %u\n",
-                         (unsigned)bus_read_u32(kVBlankCounter), (unsigned)pl,
-                         (unsigned)bus_read_u8(pl + 0x21u), (unsigned)kind,
-                         (unsigned)bus_read_u8(g_cpu.R[2] + 4u),
-                         (unsigned)bus_read_u8(g_cpu.R[2] + 5u), (unsigned)g_cpu.R[3]);
+                         "owner %u kind %u%s site (%u,%u) prio %u from %08X\n",
+                         (unsigned)bus_read_u32(kVBlankCounter), (unsigned)pl, owner, (unsigned)kind,
+                         (kind == 9u || kind == 0x11u) ? "" : "?",
+                         site_ok ? (unsigned)bus_read_u8(site + 4u) : 0u,
+                         site_ok ? (unsigned)bus_read_u8(site + 5u) : 0u, (unsigned)g_cpu.R[3],
+                         (unsigned)g_cpu.R[14]);
             std::fflush(stderr);
         }
     }
@@ -4070,17 +4119,1859 @@ void ai_queue_build_observer(void) {
     if (original) original();
 }
 
+// ONE RUNG UP from the queue call, found by reading the return address of the
+// requests a working match makes (three-army control, 2026-12-10): every kind
+// has its own requester, and each has exactly one caller in the image.
+//   kind 10 <- FUN_02094BDC   kind 11 <- FUN_02095588
+//   kind 12 <- FUN_02095A00   kind 13 <- FUN_02095E50
+//   the unit-train decision <- FUN_0208C564
+// Counting these says which half of a stalled match is dead: requesters that
+// run and never reach the queue call, or requesters never entered at all. The
+// observers are registered only with LB_AI_CENSUS (see the registration gate),
+// so the shipped build pays nothing.
+constexpr uint32_t kAiAskAddr[] = {
+    0x0208C564u,   // 0: the AI asking which building trains a unit
+    0x02094BDCu,   // 1: the requester behind build kind 10
+    0x02095588u,   // 2: the requester behind build kind 11
+    0x02095A00u,   // 3: the requester behind build kind 12
+    0x02095E50u,   // 4: the requester behind build kind 13
+    // And the rung above those, from the same return addresses: whether a
+    // requester that never runs sits inside a pass that runs, or inside a pass
+    // that does not.
+    0x0208C204u,   // 5: the unit-production pass; calls 0
+    0x020944A4u,   // 6: calls 1
+    0x0209526Cu,   // 7: calls 4
+    0x0209552Cu,   // 8: calls 2 and 3
+};
+constexpr const char* const kAiAskName[] = {
+    "train-ask", "ask-kind10", "ask-kind11", "ask-kind12", "ask-kind13",
+    "train-pass", "ask10-pass", "ask13-pass", "ask1112-pass",
+};
+constexpr unsigned kAiAskCount = sizeof(kAiAskAddr) / sizeof(kAiAskAddr[0]);
+unsigned g_aiask_tick[kAiAskCount], g_aiask_grand[kAiAskCount];
+
+// The distinct callers, learned as they happen: the next rung up, if it is ever
+// needed, is whoever these report.
+static void ai_ask_note(unsigned slot) {
+    if (slot >= kAiAskCount || ai_census_every() <= 0) return;
+    ++g_aiask_tick[slot];
+    ++g_aiask_grand[slot];
+    static uint32_t lrs[kAiAskCount][4];
+    static int nl[kAiAskCount];
+    bool seen = false;
+    for (int i = 0; i < nl[slot]; ++i) seen = seen || lrs[slot][i] == g_cpu.R[14];
+    if (!seen && nl[slot] < 4) {
+        lrs[slot][nl[slot]++] = g_cpu.R[14];
+        std::fprintf(stderr, "[lb_aicensus] %s (%08X) ran, called by %08X, r0 %08X\n",
+                     kAiAskName[slot], (unsigned)kAiAskAddr[slot],
+                     (unsigned)g_cpu.R[14], (unsigned)g_cpu.R[0]);
+        std::fflush(stderr);
+    }
+}
+
+#define LB_AI_ASK_OBSERVER(NAME, SLOT)                                        \
+    void NAME(void) {                                                         \
+        ai_ask_note(SLOT);                                                    \
+        void (*original)(void) = lb_dispatch_original(0, kAiAskAddr[SLOT]);   \
+        if (original) original();                                             \
+    }
+LB_AI_ASK_OBSERVER(ai_train_ask_observer,      0)
+LB_AI_ASK_OBSERVER(ai_ask_kind10_observer,     1)
+LB_AI_ASK_OBSERVER(ai_ask_kind11_observer,     2)
+LB_AI_ASK_OBSERVER(ai_ask_kind12_observer,     3)
+LB_AI_ASK_OBSERVER(ai_ask_kind13_observer,     4)
+LB_AI_ASK_OBSERVER(ai_train_pass_observer,     5)
+LB_AI_ASK_OBSERVER(ai_ask10_pass_observer,     6)
+LB_AI_ASK_OBSERVER(ai_ask13_pass_observer,     7)
+LB_AI_ASK_OBSERVER(ai_ask1112_pass_observer,   8)
+#undef LB_AI_ASK_OBSERVER
+
+// TWO RUNGS ABOVE the requesters, read out of the image itself (build/lb_xref.py
+// for the caller graph, build/lb_dis.py for the listing; written up in docs/478).
+// The AI does not decide in one go. Its phase driver FUN_0208AC28 -- reached
+// indirectly, no BL anywhere in the image points at it -- calls FUN_0208AD00
+// (AI, mask) at five sites and nowhere else, and the mask decides which ONE
+// phase that pass runs:
+//
+//   mask 1    build planning -> [AI+0x4C] FUN_020942E0, the caller of the
+//                               kind-10 (0x020944A4) and kind-13 (0x0209526C) branches
+//   mask 2                   -> [AI+0x50] FUN_0208B188
+//   mask 4    unit production-> [AI+0x54] FUN_0208C204
+//   mask 8                   -> [AI+0x58] FUN_0209EB68 and [AI+0x48] FUN_0209E57C
+//   mask 0xF  all of them at once, when the driver's own flag says so
+//
+// Which one runs comes from a byte the driver owns: r5 = [AI+0x35], and it
+// picks mask 1 when r5 mod 6 is 0, mask 2 when r5+2 mod 6 is 0, mask 4 when
+// r5+3 mod 3 is 0, else mask 8 -- then counts that byte up, resetting it above
+// 0xD. A pass every 13 calls of the driver therefore plans twice and produces
+// twice. An AI whose phase byte never moves, or a driver that never runs, shows
+// as production AND planning both zero while its AI object sits in the list --
+// which is the four-army picture as measured.
+//
+// Both the driver and FUN_0208AD00 open with the SAME predicate, and one zero
+// from it closes the whole AI without a fault:
+//
+//   blx 0x020875C8 (an ARM thunk) -> FUN_020875D4:
+//        r2 = [0x0215540C]                     the team pool (kTeamPool below)
+//        tail call FUN_02086CA4(team_pool, obj)
+//   FUN_02086CA4:  bl 0x02087634 -> X
+//                  if (byte[obj] == byte[X]) return 0;   // that id is the local player
+//                  return team_pool->[8][byte[obj]];     // else the id's team object
+//
+// The driver passes what [AI+0] leads to (through FUN_0208A318); the think
+// function passes AI+0x36. Nothing the census printed so far shows either -- it
+// prints the owner at AI+0x24, which is a different field entirely. Observers
+// only: each calls the cartridge's own function and writes no game memory.
+constexpr uint32_t kAiPhaseDriver = 0x0208AC28u;   // thumb: the AI's phase driver
+constexpr uint32_t kAiThinkFn     = 0x0208AD00u;   // thumb: (AI, mask) -> one phase
+constexpr uint32_t kAiTeamOfId    = 0x02086CA4u;   // arm: (team pool, obj) -> team, or 0
+constexpr uint32_t kAiDriverCall  = 0x0208AC34u;   // the driver's blx through the thunk
+constexpr uint32_t kAiThinkCall   = 0x0208AD0Cu;   // think's blx through the thunk
+constexpr uint32_t kAiPhaseFlag   = 0x0208ADFCu;   // the driver's literal: its "all phases" flag
+constexpr uint32_t kAiTeamPool    = 0x0215540Cu;   // the team pool: +8 array, +0xC count
+
+unsigned g_aiphase_tick, g_aiphase_grand;
+unsigned g_aithink_tick[16], g_aithink_grand[16];            // by mask & 0xF
+// [asked, team found, no team][0 = the driver asked, 1 = think asked]
+unsigned g_aigate_grand[3][2];
+
+void ai_phase_driver_observer(void) {
+    if (ai_census_every() > 0) {
+        ++g_aiphase_tick;
+        ++g_aiphase_grand;
+        const auto ram = [](uint32_t p) { return p >= 0x02000000u && p < 0x02400000u; };
+        const uint32_t ai = g_cpu.R[0];
+        // The arguments, printed raw for the first three entries: what the
+        // driver is handed is the first thing worth knowing, and the field
+        // reads below are only worth doing for a pointer that is really RAM.
+        static unsigned shown = 0;
+        if (shown++ < 3u)
+            std::fprintf(stderr, "[lb_aicensus] phase driver entered from %08X with "
+                         "r0 %08X r1 %08X r2 %08X r3 %08X\n",
+                         (unsigned)g_cpu.R[14], (unsigned)g_cpu.R[0], (unsigned)g_cpu.R[1],
+                         (unsigned)g_cpu.R[2], (unsigned)g_cpu.R[3]);
+        static uint32_t said[8];
+        static unsigned n = 0;
+        bool known = false;
+        for (unsigned i = 0; i < n && !known; ++i) known = said[i] == ai;
+        if (!known && n < 8u && ram(ai)) {
+            said[n++] = ai;
+            std::fprintf(stderr, "[lb_aicensus] phase driver ran: AI %08X link[+0] %08X "
+                         "flag[+0x31] %u phase[+0x35] %u, entered from %08X\n",
+                         (unsigned)ai, (unsigned)bus_read_u32(ai),
+                         (unsigned)bus_read_u8(ai + 0x31u), (unsigned)bus_read_u8(ai + 0x35u),
+                         (unsigned)g_cpu.R[14]);
+            std::fflush(stderr);
+        }
+    }
+    void (*original)(void) = lb_dispatch_original(0, kAiPhaseDriver);
+    if (original) original();
+}
+
+void ai_think_observer(void) {
+    if (ai_census_every() > 0) {
+        const uint32_t mask = g_cpu.R[1] & 0xFu;
+        ++g_aithink_tick[mask];
+        ++g_aithink_grand[mask];
+        const auto ram = [](uint32_t p) { return p >= 0x02000000u && p < 0x02400000u; };
+        const uint32_t ai = g_cpu.R[0];
+        struct Key { uint32_t ai, mask; };
+        static Key said[16];
+        static unsigned n = 0;
+        bool known = false;
+        for (unsigned i = 0; i < n && !known; ++i) known = said[i].ai == ai && said[i].mask == mask;
+        if (!known && n < 16u && ram(ai)) {
+            said[n++] = Key{ai, mask};
+            std::fprintf(stderr, "[lb_aicensus] think: AI %08X mask %u id[+0x36] %u "
+                         "owner[+0x24] %u prod-flag[+0x32] %u phase[+0x35] %u | plan[+0x4C] %08X "
+                         "prod[+0x54] %08X a50 %08X a58 %08X a48 %08X a44 %08X\n",
+                         (unsigned)ai, (unsigned)mask, (unsigned)bus_read_u8(ai + 0x36u),
+                         (unsigned)bus_read_u8(ai + 0x24u), (unsigned)bus_read_u8(ai + 0x32u),
+                         (unsigned)bus_read_u8(ai + 0x35u), (unsigned)bus_read_u32(ai + 0x4Cu),
+                         (unsigned)bus_read_u32(ai + 0x54u), (unsigned)bus_read_u32(ai + 0x50u),
+                         (unsigned)bus_read_u32(ai + 0x58u), (unsigned)bus_read_u32(ai + 0x48u),
+                         (unsigned)bus_read_u32(ai + 0x44u));
+            std::fflush(stderr);
+        }
+    }
+    void (*original)(void) = lb_dispatch_original(0, kAiThinkFn);
+    if (original) original();
+}
+
+// The team lookup, seen only from the two AI call sites: the other 136 sites
+// that go through the same thunk are not the AI, and are not logged. Its answer
+// is in r0 once the cartridge's own function has run.
+void ai_team_gate_observer(void) {
+    const uint32_t lr = g_cpu.R[14] & ~1u;
+    const unsigned who = (lr == kAiThinkCall) ? 1u : (lr == kAiDriverCall) ? 0u : 2u;
+    const bool want = ai_census_every() > 0 && who < 2u;
+    uint32_t obj = 0u;
+    if (want) {
+        obj = g_cpu.R[1];
+        ++g_aigate_grand[0][who];
+    }
+    void (*original)(void) = lb_dispatch_original(0, kAiTeamOfId);
+    if (original) original();
+    if (!want) return;
+    const uint32_t team = g_cpu.R[0];
+    ++g_aigate_grand[team ? 1u : 2u][who];
+    const auto ram = [](uint32_t p) { return p >= 0x02000000u && p < 0x02400000u; };
+    struct Key { uint32_t obj, team; };
+    static Key said[16];
+    static unsigned n = 0;
+    bool known = false;
+    for (unsigned i = 0; i < n && !known; ++i) known = said[i].obj == obj && said[i].team == team;
+    if (!known && n < 16u && ram(obj)) {
+        said[n++] = Key{obj, team};
+        const uint32_t pool = bus_read_u32(kAiTeamPool);
+        const uint32_t arr = ram(pool) ? bus_read_u32(pool + 8u) : 0u;
+        const unsigned id = (unsigned)bus_read_u8(obj);
+        const uint32_t slot = (ram(arr) && id < 16u) ? bus_read_u32(arr + 4u * id) : 0u;
+        std::fprintf(stderr, "[lb_aicensus] team lookup for the %s: obj %08X id %u -> %s%08X "
+                     "(pool %08X array %08X count %d, array[id] %08X)\n",
+                     who ? "think pass" : "phase driver", (unsigned)obj, id,
+                     team ? "" : "nothing, ", (unsigned)team, (unsigned)pool, (unsigned)arr,
+                     ram(pool) ? (int)bus_read_u32(pool + 0xCu) : -1, (unsigned)slot);
+        std::fflush(stderr);
+    }
+}
+
+// ONE RUNG ABOVE the phase driver, and the last rung before "nobody asked":
+// FUN_0208B01C is the update pass that walks the AI list, and it is the ONLY
+// branch site to FUN_0208AC28 in the whole image (build/lb_xref.py, read with
+// capstone). Its own body has two stops ahead of the driver:
+//
+//   blx 0x0208834C (an ARM thunk -> FUN_0208336C); r0 == 0 ends the pass
+//   for (i = 0; i < [[0x0215697C]+8]; ++i) {
+//       r6 = [[0x0215697C]+4][i];               the AI object
+//       blx 0x020092A8 (an island -> FUN_02008DEC); an object of that AI
+//       if (byte[result + 0x1B] != 0) continue;  that AI is passed over
+//       bl  0x0208AC28                          the phase driver
+//   }
+//
+// So a zero driver count is one of exactly three things: the pass never runs,
+// its opening gate answers 0, or every AI's +0x1B byte is set. The first two
+// print separately. The per-AI test is not hooked: the island at 0x020092A8 is
+// not a dispatch site the runtime consults (a hook there counted nothing in
+// either boot), and the arithmetic settles it anyway -- in a match that plays,
+// 1164 passes produced 2324 driver entries, which is the AI list's two objects
+// per pass, so nothing was ever passed over.
+constexpr uint32_t kAiUpdateLoop   = 0x0208B01Cu;   // thumb: the pass that calls the driver
+constexpr uint32_t kAiLoopGate     = 0x0208834Cu;   // arm thunk -> FUN_0208336C
+constexpr uint32_t kAiLoopGateRet  = 0x0208B022u;   // the loop's gate call returns here
+
+unsigned g_ailoop_grand;
+unsigned g_ailoop_gate[2];      // [0] the opening gate answered 0, [1] it answered a pointer
+
+void ai_update_loop_observer(void) {
+    if (ai_census_every() > 0) {
+        ++g_ailoop_grand;
+        static bool said = false;
+        if (!said) {
+            said = true;
+            const uint32_t v = bus_read_u32(0x0215697Cu);
+            std::fprintf(stderr, "[lb_aicensus] AI update pass ran (0208B01C); AI list %08X holds %d\n",
+                         (unsigned)v,
+                         (v >= 0x02000000u && v < 0x02400000u)
+                             ? (int)bus_read_u32(v + 8u) : -1);
+            std::fflush(stderr);
+        }
+    }
+    void (*original)(void) = lb_dispatch_original(0, kAiUpdateLoop);
+    if (original) original();
+}
+
+void ai_loop_gate_observer(void) {
+    const bool want = ai_census_every() > 0 && (g_cpu.R[14] & ~1u) == kAiLoopGateRet;
+    void (*original)(void) = lb_dispatch_original(0, kAiLoopGate);
+    if (original) original();
+    if (!want) return;
+    const uint32_t r = g_cpu.R[0];
+    ++g_ailoop_gate[r ? 1u : 0u];
+    static unsigned said[2];
+    if (said[r ? 1u : 0u]++ < 2u)
+        std::fprintf(stderr, "[lb_aicensus] the update pass's opening gate answered %08X%s\n",
+                     (unsigned)r, r ? " (the pass goes on)" : " (the pass stops here)");
+}
+
+// The per-AI test the loop makes before it calls the driver is not hooked: an
+// override at the island 0x020092A8 is never consulted (0 hits in a boot where
+// the loop ran 1164 times), and the pass and driver counts already show that no
+// AI was ever passed over.
+
+// ONE RUNG ABOVE the update pass, and the last one. Nothing in the image
+// branches to FUN_0208B01C (build/lb_xref.py): it is installed as a task, and
+// the installation happens in FUN_0208AF58, the AI module's own state machine,
+// which reads a state word at [obj+0x104] and has three cases:
+//
+//   4     0x0208AF74: make an AI object for each of four slots (through
+//                     FUN_0208AED4 / FUN_0208A9C4 / FUN_0208B05C, the last
+//                     storing it in a table by its id)
+//   0x12  0x0208AFE8
+//   0x17  0x0208AFD2: r0 = 0x0208B01D (the update pass, Thumb), r2 = 0x12;
+//                     blx FUN_02089DE4, and the handle is stored away. That is
+//                     the only way the update pass -- and so every think pass,
+//                     every unit production and every build plan -- ever runs.
+//
+// A four-army match demonstrably reaches the first case: the census counts the
+// AI objects and their teams. So the last question above the silence is whether
+// state 0x17 is ever reached, and whether the scheduler accepts the task.
+constexpr uint32_t kAiStartFn  = 0x0208AF58u;   // thumb: the AI module's state machine
+constexpr uint32_t kTaskRegFn  = 0x02089DE4u;   // ARM, not thumb: the `blx #0x2089de4` at
+                                                // 0x0208AFE0 carries no thumb bit, and
+                                                // 0x02089DE4 decodes in ARM as
+                                                // `push {r4,r5,r6,r7,r8,lr}`. The
+                                                // scheduler's add-a-task entry.
+constexpr uint32_t kTaskRegRet = 0x0208AFE4u;   // the state machine's call returns here
+
+unsigned g_aistate_grand[3];    // case 4, case 0x12, case 0x17; anything else counted as 0x12
+unsigned g_aistate_other;
+unsigned g_aistate_seq[64], g_aistate_n;   // every state, in the order the calls came
+unsigned g_taskreg_grand[2];    // [0] a handle came back, [1] the scheduler answered 0
+unsigned g_taskreg_from_sm;     // ...of those, the ones called by the state machine
+
+// WHO CALLS THE STATE MACHINE. Nothing in the image branches to FUN_0208AF58
+// and the word 0x0208AF59 is stored nowhere in it (build/lb_xref.py callers,
+// ptrs), so the entry happens through a value that exists only at runtime. LR
+// at entry is the one quantity that names the caller for certain: a BL/BLX
+// leaves the return address there, and a return address is always IN the image,
+// so it can be disassembled afterwards. Tally by return address, and print the
+// first call of each (object, state) with the arguments and the two bytes case
+// 4 tests, [obj+0x1C] and [obj+0x20].
+struct AiCallSite { uint32_t lr; unsigned n; };
+AiCallSite g_aistate_site[16];
+unsigned g_aistate_site_n;
+
+struct TaskRegSite { uint32_t lr; uint32_t fn; unsigned n; };
+TaskRegSite g_taskreg_site[24];
+unsigned g_taskreg_site_n;
+
+// WHO FIRES THE EVENT THAT CARRIES A COMMAND TO THE AI MODULE. The island at
+// 0x0208AF38 -- read in full -- is not a vtable method:
+//
+//   0208AF38 push {r3,lr}        0208AF3A ldr r0,[r1,#0xc]   ; the event's type
+//   0208AF3C cmp r0,#0xd / beq 0x0208AF46                    ; -> FUN_0208AF58
+//   0208AF40 cmp r0,#0xf / beq 0x0208AF4E                    ; -> FUN_0208AFFC
+//   0208AF44 pop {r3,pc}                                    ; anything else: no call
+//
+// It is REGISTERED twice by the AI module's own setup -- 0x0208AE06 loads the
+// word 0x0208AF39 from its literal at 0x0208AE60, and `movs r1,#0xd; blx
+// FUN_02009A3C` at 0x0208AE0E..0x0208AE12 registers it for event 0xD, the same
+// again with 0xF at 0x0208AE28..0x0208AE2C. Nothing branches to the island, so
+// the caller is whoever holds that registration, and the measured return
+// address (0x0208AF4C, the instruction after `bl #0x208af58`) confirms the
+// island is the path. LR at the island therefore names the firer -- the event
+// system's dispatch loop -- which is the last thing above the command sequence.
+//
+// r1 is the event object: [event+0xC] is its type and [event+0x104] the command
+// the state machine switches on. r0 is what the firer passes first.
+AiCallSite g_aievent_site[16];
+unsigned g_aievent_site_n;
+
+// IS THE COMMAND EVER EVEN QUEUED? Above the island sits the game's event
+// drain, FUN_02009b30 (ARM, 524 bytes). Read from 0x02009C04:
+//
+//   02009C10 bl  #0x20f151c            ; pop the next queued event  -> r5
+//   02009C14 movs r5, r0 / beq out    ; the queue is empty
+//   02009C24 ldr r0, [r5, #0xc]       ; the event's TYPE (0xD for the AI's)
+//   02009C28 add r0, r4, r0, lsl #4   ; the registration row for that type
+//   02009C2C ldr r1, [r0, #0x1c]      ; the head of that row's handler chain
+//   02009C38 ldrb r0, [r1, #0xc]      ; a per-registration skip byte
+//   02009C3C ldr  r6, [r1, #4]        ; the next registration
+//   02009C40 cmp r0,#0 / bne skip     ; skipped registrations are not called
+//   02009C48 ldr r0, [r1, #0x14]      ; the registration's own argument
+//   02009C4C ldr r2, [r1, #0x10]      ; the registration's handler -- the island
+//   02009C50 mov r1, r5               ; r1 = the queued event
+//   02009C54 blx r2                   ; <-- LR 0x02009C58, the measured caller
+//
+// FUN_020F151C is the pop: it unlinks [list+4], decrements the count at
+// [list+0xC] and returns the node. Hooking it at the drain's two call sites
+// (LR = 0x02009C14 for the first pop, 0x02009C9C for the next) therefore sees
+// EVERY queued event of EVERY type, whether or not any registration receives
+// it. That is the fork: if a four-army boot queues commands 0x16..0x18 and the
+// AI's island still never runs for them, the break is in the registration
+// chain; if the queue never holds them, the break is in whatever posts them.
+constexpr uint32_t kEventDrain   = 0x02009B30u;   // arm: the drain itself
+constexpr uint32_t kEventPop     = 0x020F151Cu;   // arm: pop the next queued event
+constexpr uint32_t kEventPopRet1 = 0x02009C14u;   // the drain's first pop
+constexpr uint32_t kEventPopRet2 = 0x02009C9Cu;   // the drain's next pop
+constexpr uint32_t kAiEventClass = 0x0213B738u;   // the first word of every AI command event
+// The other two events of this family, named by the RTTI string inside their
+// class block (see build/lb_dis.py hex 0x0213B7D8): Battles::CreateGameResultEvent
+// (type 0xE) is "this stage of the walk finished", and Battles::DestroyGameEvent
+// (type 0xF) is the round teardown. The stage walk advances through the first
+// of them: the round's dispatcher at 0x020A2194 sends type 0xD to the stage
+// handler at 0x020A1A6C and type 0xE to the stage advancer at 0x020A1B34.
+constexpr uint32_t kResultEventClass = 0x0213B7D8u;
+constexpr uint32_t kCgeStageAdvancer = 0x020A1B34u;   // thumb: the type-0xE handler
+constexpr uint32_t kCgeCtor      = 0x02009F38u;   // arm: the CreateGameEvent constructor
+// THE POST BOUNDARY. FUN_020099E4 (ARM, 0x020099E4..0x02009A38) is the game's
+// one event-post call -- 174 branch sites in the image, found by build/lb_bl.py,
+// which lb_xref.py cannot see because they are ARM `bl`. Read in full it is a
+// lock, a list append and an unlock, with no acceptance test anywhere:
+//
+//   020099EC mov r5,r0 / mov r4,r1        ; r0 = the manager, r1 = the event
+//   020099F0 add r0,r5,#0x838 (as #0x38+#0x800); str r0,[sp]
+//   02009A08 bl #0x210e884                ; lock(manager+0x838)
+//   02009A10 add r0,r5,#8 / mov r1,r4
+//   02009A14 bl #0x20f14d4                ; append the node to the list at manager+8
+//   02009A28 bl #0x210e908                ; unlock
+//   02009A2C mov r0,#0                    ; the return value carries no verdict
+//
+// The list head is {+0 unused, +4 head, +8 tail, +0xC count}, so reading the
+// count of the FIFO at [manager+8] -- the word at manager+0x14 -- before and
+// after the call shows whether the append happened without changing anything.
+// The drain FUN_02009b30 moves that FIFO into the stack list it dispatches
+// from, so "posted" and "popped" are the two ends of exactly this queue.
+constexpr uint32_t kEventPost    = 0x020099E4u;   // arm: post(manager, event)
+
+// The class word is not anonymous: 0x0213B738 is a class-info block whose RTTI
+// name, read as ASCII at 0x0213B740, is "N7Battle...51CreateGameEventE". These
+// are not opaque "commands" -- they are CreateGameEvent objects, the round's
+// create-your-game-objects event, and the word at +0x104 is its stage. The
+// constructor is reached only through a dispatch entry (nothing branches to it),
+// and it stores 0 to [obj+0x104], so whoever constructs one is whoever starts a
+// stage walk, and LR there names it.
+AiCallSite g_cge_site[16];
+unsigned g_cge_site_n;
+unsigned g_cge_ctor_grand;
+
+void ai_cge_ctor_observer(void) {
+    const bool on = ai_census_every() > 0;
+    const uint32_t obj = on ? g_cpu.R[0] : 0u;
+    const uint32_t a1 = on ? g_cpu.R[1] : 0u, a2 = on ? g_cpu.R[2] : 0u;
+    const uint32_t lr = on ? g_cpu.R[14] : 0u;
+    void (*original)(void) = lb_dispatch_original(0, kCgeCtor);
+    if (original) original();
+    if (!on) return;
+    ++g_cge_ctor_grand;
+    unsigned slot = 16u;
+    for (unsigned i = 0; i < g_cge_site_n; ++i)
+        if (g_cge_site[i].lr == (lr & ~1u)) { slot = i; break; }
+    if (slot == 16u && g_cge_site_n < 16u) {
+        slot = g_cge_site_n;
+        g_cge_site[g_cge_site_n++] = AiCallSite{lr & ~1u, 0u};
+    }
+    if (slot < 16u) ++g_cge_site[slot].n;
+    static unsigned n = 0;
+    if (n++ < 40u)
+        std::fprintf(stderr, "[lb_aicensus] CreateGameEvent constructed: obj %08X stage %u "
+                     "src %08X arg %08X, called from %08X%s\n",
+                     (unsigned)obj,
+                     (obj >= 0x02000000u && obj < 0x02400000u)
+                         ? (unsigned)bus_read_u32(obj + 0x104u) : 0xFFFFu,
+                     (unsigned)a1, (unsigned)a2,
+                     (unsigned)(lr & ~1u), (lr & 1u) ? " (thumb)" : " (arm)");
+}
+
+unsigned g_eventq_drain_grand;      // drain passes
+unsigned g_eventq_pop_grand;        // pops that returned an event
+unsigned g_eventq_empty;            // pops that found the queue empty
+unsigned g_eventq_ai[2];            // events of type 0xD / 0xF: what the AI could get
+unsigned g_eventq_seq[120], g_eventq_n;  // [type]<<8 | command, in queue order
+
+void ai_event_drain_observer(void) {
+    if (ai_census_every() > 0) ++g_eventq_drain_grand;
+    void (*original)(void) = lb_dispatch_original(0, kEventDrain);
+    if (original) original();
+}
+
+void ai_event_pop_observer(void) {
+    // Not LR-filtered, deliberately. Two sites in FUN_02009b30 do the draining,
+    // but a four-army boot demonstrably delivered command 9 to the AI's island
+    // with NO pop at either of them -- so some other caller pops from some other
+    // list too. Reading the popped node's own type word is what makes the count
+    // complete; the pop is a leaf and this whole block runs only under
+    // LB_AI_CENSUS.
+    const uint32_t lr = g_cpu.R[14];
+    const uint32_t list = g_cpu.R[0];      // the list this pop takes from
+    const bool on = ai_census_every() > 0;
+    void (*original)(void) = lb_dispatch_original(0, kEventPop);
+    if (original) original();
+    if (!on) return;
+    const uint32_t ev = g_cpu.R[0];
+    if (ev == 0u) { ++g_eventq_empty; return; }
+    ++g_eventq_pop_grand;
+    if (ev < 0x02000000u || ev >= 0x02400000u) return;
+    const unsigned type = (unsigned)bus_read_u32(ev + 0xcu);
+    // Type alone is not an identity: plenty of unrelated list nodes happen to
+    // hold 0xD at +0xC, and their +0x104 is garbage. Every event the AI's
+    // island receives carries the same first word -- 0x0213B738, measured on
+    // all 25 three-army and all 22 four-army events -- so class word AND type
+    // together pick the AI's command events out of the noise.
+    if ((type != 0xDu && type != 0xFu) || bus_read_u32(ev) != kAiEventClass) return;
+    const unsigned cmd  = (unsigned)bus_read_u32(ev + 0x104u);
+    ++g_eventq_ai[type == 0xFu];
+    if (g_eventq_n < 120u) g_eventq_seq[g_eventq_n++] = (type << 8) | (cmd & 0xFFu);
+    // Which list it came off, since the drain dispatches from a list on its own
+    // frame after moving the posted-event FIFO into it: the list address on the
+    // line is what ties a pop to the queue the post call appends to.
+    static uint32_t seen_lists[6];
+    static unsigned nlists = 0;
+    bool known_list = false;
+    const bool list_ram = list >= 0x02000000u && list < 0x03000000u;
+    for (unsigned i = 0; i < nlists && !known_list; ++i) known_list = seen_lists[i] == list;
+    if (!known_list && nlists < 6u && list_ram) {
+        seen_lists[nlists++] = list;
+        std::fprintf(stderr, "[lb_aicensus] a CreateGameEvent was popped from the list at %08X "
+                     "(its head/tail/count now %08X/%08X/%u)\n", (unsigned)list,
+                     (unsigned)bus_read_u32(list + 4u), (unsigned)bus_read_u32(list + 8u),
+                     (unsigned)bus_read_u32(list + 0xcu));
+    }
+    struct Key { uint32_t ev; unsigned cmd; };
+    static Key said[64];
+    static unsigned n = 0;
+    bool known = false;
+    for (unsigned i = 0; i < n && !known; ++i) known = said[i].ev == ev && said[i].cmd == cmd;
+    if (!known && n < 64u) {
+        said[n++] = Key{ev, cmd};
+        const bool from_drain = (lr & ~1u) == kEventPopRet1 || (lr & ~1u) == kEventPopRet2;
+        std::fprintf(stderr, "[lb_aicensus] queued event: %08X type %X command %X popped at "
+                     "%08X%s %s (drain pass %u)\n", (unsigned)ev, type, cmd,
+                     (unsigned)(lr & ~1u), (lr & 1u) ? " (thumb)" : " (arm)",
+                     from_drain ? "- the drain" : "- ANOTHER caller",
+                     g_eventq_drain_grand);
+        std::fflush(stderr);
+    }
+}
+
+// Nesting, so a post can be attributed to the advancer entry that made it
+// rather than inferred from the order of two log lines: the advancer observer
+// numbers its entries and keeps a depth, and the post observer prints the
+// innermost entry it is inside of. A post that appears outside every advancer
+// entry while the stage counter still moves names a SECOND producer, and that
+// is a fact worth having rather than assuming.
+unsigned g_adv_depth;                        // advancer calls currently on the stack
+unsigned g_adv_seq;                          // advancer entries, numbered
+unsigned g_adv_innermost;                    // number of the innermost live entry
+unsigned g_post_inside_adv;                  // CreateGameEvent posts made inside one
+unsigned g_post_outside_adv;                 // ... and made outside one
+
+// THE POST BOUNDARY'S TALLY. Three questions this answers and no other probe
+// can: does a stage ever reach the post call at all; does the post call's own
+// append land in the queue; and who is holding the event when it is posted.
+// The event is identified by its class word rather than by its type, for the
+// reason recorded above -- [node+0xC] == 0xD is not an identity. The class words
+// name themselves, as the RTTI string inside each class block:
+//
+//   0x0213B738 "N7Battles15CreateGameEventE"       the stage event, type 0xD
+//   0x0213B7D8 "N7Battles21CreateGameResultEventE" "that stage is done", type 0xE
+//   0x0213B818 "N7Battles16DestroyGameEventE"      type 0xF
+//
+// The round's dispatcher at 0x020A2194 switches on the event's TYPE through a
+// halfword table at 0x020A21AC; its type 0xD case calls bl #0x20a1a6c (the
+// stage handler) and its type 0xE case calls bl #0x20a1b34 (the advancer). So
+// the walk is: a stage event is handled, that stage's work posts a result
+// event, and the result event is what makes the next stage event. Counting
+// only stage events would miss the link, so both are counted here.
+unsigned g_post_grand;                       // every call of the post function
+unsigned g_post_cge;                         // ... of which carried a CreateGameEvent
+unsigned g_post_result;                      // ... a CreateGameResultEvent
+unsigned g_post_notqueued;                   // ... where the queue count did NOT grow
+unsigned g_post_hist[0x20];                  // CreateGameEvent posts, per stage
+unsigned g_post_seq[40], g_post_n;           // those stages, in post order
+struct CgePostSite { uint32_t lr; unsigned n; };
+CgePostSite g_post_site[12];
+unsigned g_post_site_n;
+struct CgePostStageSite { uint32_t stage, lr; unsigned n; };
+CgePostStageSite g_post_ss[64];              // (stage, poster) pairs, deduplicated
+unsigned g_post_ss_n;
+struct AdvPostSite { uint32_t lr; unsigned n; };
+AdvPostSite g_adv_site[12];                  // who posts each result event
+unsigned g_adv_site_n;
+
+void ai_event_post_observer(void) {
+    const bool on = ai_census_every() > 0;
+    void (*original)(void) = lb_dispatch_original(0, kEventPost);
+    if (!on) { if (original) original(); return; }
+    // r0 = the event system (its FIFO of posted events is the list at [r0+8]),
+    // r1 = the event. Both are read before the call, because the append is what
+    // has to be observed happening: the FIFO's count field is the word at
+    // r0+0x14 and an accepted post moves it by exactly one. The event system is
+    // NOT in the heap window the other probes use -- its global is 0x02150A90,
+    // read through FUN_020097F8 by every poster -- so the test here spans the
+    // whole ARM9 RAM window and the pointer is printed rather than assumed.
+    const uint32_t mgr = g_cpu.R[0], ev = g_cpu.R[1], lr = g_cpu.R[14];
+    const bool ram = mgr >= 0x02000000u && mgr < 0x03000000u;
+    const bool evram = ev >= 0x02000000u && ev < 0x02400000u;
+    const uint32_t cls = evram ? bus_read_u32(ev) : 0u;
+    const bool cge = cls == kAiEventClass;
+    const bool adv = cls == kResultEventClass;
+    const unsigned stage = cge ? (unsigned)bus_read_u32(ev + 0x104u) : 0xFFFFu;
+    const unsigned type  = evram ? (unsigned)bus_read_u32(ev + 0xcu) : 0xFFFFu;
+    const unsigned q0 = ram ? (unsigned)bus_read_u32(mgr + 8u + 0xcu) : 0xFFFFFFFFu;
+    if (original) original();               // exactly once, untouched
+    ++g_post_grand;
+    if (!cge && !adv) return;
+    const unsigned q1 = ram ? (unsigned)bus_read_u32(mgr + 8u + 0xcu) : 0xFFFFFFFFu;
+    const bool appended = ram && q1 == q0 + 1u;
+    if (!appended) ++g_post_notqueued;
+    static unsigned once = 0;
+    if (ram && !once) {                     // once per boot: where the append lands
+        once = 1u;
+        std::fprintf(stderr, "[lb_aicensus] the event system is at %08X, its posted-event FIFO "
+                     "at %08X (count word %08X held %u before this post)\n",
+                     (unsigned)mgr, (unsigned)(mgr + 8u), (unsigned)(mgr + 8u + 0xcu), q0);
+    }
+    if (cge) {
+        ++g_post_cge;
+        if (g_adv_depth) ++g_post_inside_adv; else ++g_post_outside_adv;
+        if (stage < 0x20u) ++g_post_hist[stage];
+        if (g_post_n < 40u) g_post_seq[g_post_n++] = stage;
+        unsigned slot = 12u;
+        for (unsigned i = 0; i < g_post_site_n; ++i)
+            if (g_post_site[i].lr == (lr & ~1u)) { slot = i; break; }
+        if (slot == 12u && g_post_site_n < 12u) {
+            slot = g_post_site_n;
+            g_post_site[g_post_site_n++] = CgePostSite{lr & ~1u, 0u};
+        }
+        if (slot < 12u) ++g_post_site[slot].n;
+        unsigned ss = 64u;
+        for (unsigned i = 0; i < g_post_ss_n; ++i)
+            if (g_post_ss[i].stage == stage && g_post_ss[i].lr == (lr & ~1u)) { ss = i; break; }
+        if (ss == 64u && g_post_ss_n < 64u) {
+            ss = g_post_ss_n;
+            g_post_ss[g_post_ss_n++] = CgePostStageSite{stage, lr & ~1u, 0u};
+        }
+        if (ss < 64u) ++g_post_ss[ss].n;
+    } else {
+        ++g_post_result;
+        unsigned as = 12u;
+        for (unsigned i = 0; i < g_adv_site_n; ++i)
+            if (g_adv_site[i].lr == (lr & ~1u)) { as = i; break; }
+        if (as == 12u && g_adv_site_n < 12u) {
+            as = g_adv_site_n;
+            g_adv_site[g_adv_site_n++] = AdvPostSite{lr & ~1u, 0u};
+        }
+        if (as < 12u) ++g_adv_site[as].n;
+    }
+    static unsigned n = 0;
+    if (n++ < 60u) {
+        // "Accepted" has to be read off the queue, not assumed. The head struct
+        // the list calls use is {+0 spare, +4 first, +8 last, +0xC count}, so
+        // the FIFO at [manager+8] shows as three words; all three are printed
+        // before and after so a claim about the queue is a claim about bytes.
+        const unsigned h0 = ram ? (unsigned)bus_read_u32(mgr + 8u + 0x4u) : 0u;
+        const unsigned t0 = ram ? (unsigned)bus_read_u32(mgr + 8u + 0x8u) : 0u;
+        if (cge)
+            std::fprintf(stderr, "[lb_aicensus] post CreateGameEvent %08X class %08X type %X "
+                         "stage %X from %08X%s%s; queue head/tail/count %08X/%08X/%u -> "
+                         "%08X/%08X/%u\n",
+                         (unsigned)ev, (unsigned)cls, type, stage, (unsigned)(lr & ~1u),
+                         (lr & 1u) ? " (thumb)" : " (arm)",
+                         g_adv_depth ? "" : "  (NOT inside a stage-advancer call)",
+                         h0, t0, q0,
+                         ram ? (unsigned)bus_read_u32(mgr + 8u + 0x4u) : 0u,
+                         ram ? (unsigned)bus_read_u32(mgr + 8u + 0x8u) : 0u, q1);
+        else
+            std::fprintf(stderr, "[lb_aicensus] post CreateGameResultEvent %08X type %X "
+                         "payload %08X from %08X%s; queue head/tail/count %08X/%08X/%u -> "
+                         "%08X/%08X/%u\n",
+                         (unsigned)ev, type, (unsigned)bus_read_u32(ev + 0x18u),
+                         (unsigned)(lr & ~1u), (lr & 1u) ? " (thumb)" : " (arm)",
+                         h0, t0, q0,
+                         ram ? (unsigned)bus_read_u32(mgr + 8u + 0x4u) : 0u,
+                         ram ? (unsigned)bus_read_u32(mgr + 8u + 0x8u) : 0u, q1);
+    }
+}
+
+// THE PRODUCER'S OWN DECISION. FUN_0x020A1B34 (thumb) is the round's handler
+// for a CreateGameResultEvent, and read in full it is the only thing in the
+// image that advances the stage walk -- build/lb_bl.py finds exactly one call
+// site, `bl #0x20a1b34` at 0x020A21E6, the type-0xE case of the dispatcher:
+//
+//   020A1B36 movs r2,#0x57 / lsls r2,r2,#2   ; r2 = 0x15C
+//   020A1B3E strb r3(1), [r4, r2]            ; [round+0x15C] = 1: a stage is in flight
+//   020A1B40 ldr  r3, [r1, #0x18]            ; the result event's payload
+//   020A1B42 cmp r3,#0 / bne 0x020A1B84      ; a payload means "not mine": other path
+//   020A1B46 ldrb r3,[r4,#1] / cmp / bne     ; [round+0x15D] must be clear
+//   020A1B4E ldrb r3,[r4,#2] / cmp / bne     ; [round+0x15E] must be clear
+//   020A1B58 ldr  r1, [r4, #-4]              ; r1 = [round+0x158]  THE STAGE COUNTER
+//   020A1B5E str  r1+1, [r4, #-4]            ; the walk moves forward here, and only here
+//   020A1B62 cmp r1,#0x19 / bne 0x020A1B6C   ; 0x19 = the walk is over: bl 0x20a199c, no post
+//   020A1B6C blx #0x20097f8                  ; the event system
+//   020A1B70 adds r4, #0x6C                  ; the source the stage is copied from:
+//   020A1B76 blx #0x200a5f4                  ;   [round+0x6C+0xEC] == [round+0x158]
+//   020A1B7E blx #0x20099e4                  ; post the next CreateGameEvent
+//   020A1B84 ...                             ; the refusal: clear 0x15C, store the
+//                                             ; payload at 0x15E, bl 0x20a22cc
+//
+// So the counter this moves is the same word the constructor copies into the new
+// event's +0x104, which is why "25 constructors" and "stages 0..0x18" agree. The
+// observer reads the counter and the three gate bytes on entry and the counter
+// again on return: a call that leaves the counter alone took the refusal branch,
+// and the gate bytes say which of the three tests refused. Nothing here changes
+// any of them.
+unsigned g_adv_grand;                        // entries of the advancer
+unsigned g_adv_advanced;                     // ... that moved the stage counter
+unsigned g_adv_refused;                      // ... that did not
+unsigned g_adv_final_stage;                  // the last counter value it left behind
+struct AdvGate { uint32_t round; unsigned before, after, f15c, f15d, f15e, payload, lr; };
+AdvGate g_adv_log[48];
+unsigned g_adv_log_n;
+
+void ai_cge_advancer_observer(void) {
+    const bool on = ai_census_every() > 0;
+    void (*original)(void) = lb_dispatch_original(0, kCgeStageAdvancer);
+    if (!on) { if (original) original(); return; }
+    const uint32_t round = g_cpu.R[0], ev = g_cpu.R[1], lr = g_cpu.R[14];
+    const bool ram = round >= 0x02000000u && round < 0x02400000u;
+    const bool evram = ev >= 0x02000000u && ev < 0x02400000u;
+    const unsigned before = ram ? (unsigned)bus_read_u32(round + 0x158u) : 0xFFFFu;
+    const unsigned f15c = ram ? (unsigned)bus_read_u8(round + 0x15Cu) : 0xFFu;
+    const unsigned f15d = ram ? (unsigned)bus_read_u8(round + 0x15Du) : 0xFFu;
+    const unsigned f15e = ram ? (unsigned)bus_read_u8(round + 0x15Eu) : 0xFFu;
+    const unsigned payload = evram ? (unsigned)bus_read_u32(ev + 0x18u) : 0xFFFFFFFFu;
+    const uint32_t cls = evram ? bus_read_u32(ev) : 0u;
+    const unsigned me = ++g_adv_seq;
+    const unsigned outer = g_adv_innermost;
+    ++g_adv_depth;
+    g_adv_innermost = me;
+    if (original) original();                // exactly once, untouched
+    g_adv_innermost = outer;
+    --g_adv_depth;
+    ++g_adv_grand;
+    if (!ram) return;
+    const unsigned after = (unsigned)bus_read_u32(round + 0x158u);
+    if (after != before) { ++g_adv_advanced; g_adv_final_stage = after; }
+    else ++g_adv_refused;
+    if (g_adv_log_n < 48u)
+        g_adv_log[g_adv_log_n++] = AdvGate{round, before, after, f15c, f15d, f15e, payload,
+                                           lr & ~1u};
+    static unsigned n = 0;
+    if (n++ < 40u)
+        std::fprintf(stderr, "[lb_aicensus] stage advancer entry %u on round %08X: counter %X -> %X, "
+                     "gate bytes 15C %u 15D %u 15E %u, result event %08X class %08X payload %08X, "
+                     "called from %08X%s -> %s\n",
+                     me, (unsigned)round, before, after, f15c, f15d, f15e,
+                     (unsigned)ev, cls, payload,
+                     (unsigned)(lr & ~1u), (lr & 1u) ? " (thumb)" : " (arm)",
+                     after != before ? "POSTED the next stage" : "REFUSED");
+}
+
+// THE GATE THE WALK STOPS AT. In the control, the CreateGameResultEvent that
+// carries the walk from stage 0x15 to stage 0x16 is posted by the wrapper at
+// 0x02036344 (`new CreateGameResultEvent(0); post(it)`), and in the whole image
+// that wrapper has exactly one caller: 0x020362D8, three instructions into
+// FUN_0x020362B8. Read in full:
+//
+//   020362B8 push {r3,lr}
+//   020362BC bl  #0x2036424            ; four getters ANDed, all on the loader's
+//   020362C0 cmp r0,#0 / popeq         ;   counter block at 0x02151F40: [6] must
+//                                     ;   be 0, [0xA] must be 0, [7] must be set,
+//                                     ;   [2] must be set -- else: no post at all
+//   020362C8 ldr r0,[pc,#0x4c]         ; -> 0x02151F40
+//   020362CC ldrb r1,[r0,#8] / cmp / beq 0x020362f4
+//   020362D8 bl  #0x2036344            ; post the result event -- the walk's next step
+//   020362E4 strb r1(0),[r0,#8]        ; and clear the byte that asked for it
+//   020362F4 ldrb r0,[r0] / cmp / popeq     ; else, if [0] is set: a different event
+//   02036300 bl  #0x2036320
+//
+// And FUN_0x02036B8C is what moves [0xA], the "loads still landing" count, and it
+// calls this poll when that count reaches zero:
+//
+//   02036B94 ldrb r1,[r0,#0xa] / sub r1,#1 / strb r1,[r0,#0xa]
+//   02036BA0 tst r1,#0xff / popne      ; still landing: nothing happens
+//   02036BA8 bl #0x2035f34 / popeq     ; [0xA] must now be zero
+//   02036BB4 bl #0x20362b8            ; the last one landed: run the poll
+//
+// So the walk continues only when the level's load count has run down to zero.
+// Both hooks read the block; neither writes it. The classification printed is
+// computed from the same six bytes the game reads, so it can be checked against
+// the post boundary's own line rather than taken on trust.
+constexpr uint32_t kLoadCtlBlock   = 0x02151F40u;   // the level loader's counter block
+constexpr uint32_t kLoadGatePoll   = 0x020362B8u;   // arm: the poll; posts the walk's next step
+constexpr uint32_t kSheetCountDown = 0x02036B8Cu;   // arm: one load lands; polls at zero
+unsigned g_gate_poll_grand;                        // entries of the poll
+unsigned g_gate_would_post, g_gate_would_other, g_gate_would_decline;
+struct GatePoll { uint32_t lr; unsigned b0, b2, b6, b7, b8, bA; };
+GatePoll g_gate_log[24];
+unsigned g_gate_n;
+unsigned g_countdown_grand;                        // load landings
+unsigned g_countdown_zeroes;                       // landings that took the count to 0
+unsigned g_countdown_last = 0xFFFFu;               // the count after the last landing
+
+void ai_load_gate_poll_observer(void) {
+    const bool on = ai_census_every() > 0;
+    void (*original)(void) = lb_dispatch_original(0, kLoadGatePoll);
+    if (!on) { if (original) original(); return; }
+    const uint32_t lr = g_cpu.R[14];
+    const unsigned b0 = (unsigned)bus_read_u8(kLoadCtlBlock + 0x00u);
+    const unsigned b2 = (unsigned)bus_read_u8(kLoadCtlBlock + 0x02u);
+    const unsigned b6 = (unsigned)bus_read_u8(kLoadCtlBlock + 0x06u);
+    const unsigned b7 = (unsigned)bus_read_u8(kLoadCtlBlock + 0x07u);
+    const unsigned b8 = (unsigned)bus_read_u8(kLoadCtlBlock + 0x08u);
+    const unsigned bA = (unsigned)bus_read_u8(kLoadCtlBlock + 0x0Au);
+    ++g_gate_poll_grand;
+    const bool anded = (b6 == 0u) && (bA == 0u) && b7 && b2;
+    if (!anded) ++g_gate_would_decline;
+    else if (b8) ++g_gate_would_post;
+    else ++g_gate_would_other;
+    if (g_gate_n < 24u) g_gate_log[g_gate_n++] = GatePoll{lr & ~1u, b0, b2, b6, b7, b8, bA};
+    static unsigned n = 0;
+    if (n++ < 24u)
+        std::fprintf(stderr, "[lb_aicensus] load-complete poll from %08X%s: block 02151F40 "
+                     "bytes 00 %u 02 %u 06 %u 07 %u 08 %u 0A %u -> %s\n",
+                     (unsigned)(lr & ~1u), (lr & 1u) ? " (thumb)" : " (arm)",
+                     b0, b2, b6, b7, b8, bA,
+                     !anded ? "the four-part test FAILS: no result event is posted"
+                            : (b8 ? "would post the result event" : "would post the other event"));
+    if (original) original();                        // exactly once, untouched
+}
+
+// THE FOUR-PART TEST ITSELF. FUN_0x02036424 is the guard whose verdict decides
+// whether the poll above posts a result event, and it is called from exactly
+// three sites -- 0x02034F58 (the stage-0x05/0x06 request), 0x02035010 (the
+// stage-0x15 request) and 0x020362BC (the poll). Its body is four getters and an
+// AND chain:
+//
+//   02036428 bl #0x2035f50   ; [0x2151F40+6] == 0
+//   02036438 bl #0x2035f34   ; [0x2151F40+0xA] == 0  (sheets still loading)
+//   02036448 bl #0x2036b7c   ; [0x2151F40+7] != 0
+//   02036458 bl #0x2035f6c   ; returns [0x2151F40+2]
+//
+// The verdict is computed here from those same four bytes rather than read out of
+// r0 after the original runs, because a post-call read is exactly the thing this
+// pass has been shown not to bracket; the entry-time bytes are the inputs, and the
+// arithmetic is the disassembly above.
+constexpr uint32_t kLoadReadyTest = 0x02036424u;   // arm: the four-part test
+unsigned g_test_grand, g_test_pass, g_test_fail;
+struct TestEval { uint32_t lr; unsigned b2, b6, b7, bA; bool pass; };
+TestEval g_test_log[16];
+unsigned g_test_n;
+
+void ai_load_ready_test_observer(void) {
+    const bool on = ai_census_every() > 0;
+    void (*original)(void) = lb_dispatch_original(0, kLoadReadyTest);
+    if (!on) { if (original) original(); return; }
+    const uint32_t lr = g_cpu.R[14];
+    const unsigned b2 = (unsigned)bus_read_u8(kLoadCtlBlock + 0x02u);
+    const unsigned b6 = (unsigned)bus_read_u8(kLoadCtlBlock + 0x06u);
+    const unsigned b7 = (unsigned)bus_read_u8(kLoadCtlBlock + 0x07u);
+    const unsigned bA = (unsigned)bus_read_u8(kLoadCtlBlock + 0x0Au);
+    const bool pass = (b6 == 0u) && (bA == 0u) && b7 && b2;
+    ++g_test_grand;
+    if (pass) ++g_test_pass; else ++g_test_fail;
+    if (g_test_n < 16u) g_test_log[g_test_n++] = TestEval{lr & ~1u, b2, b6, b7, bA, pass};
+    static unsigned n = 0;
+    if (n++ < 24u)
+        std::fprintf(stderr, "[lb_aicensus] the load-ready test ran from %08X%s: "
+                     "block 02151F40 bytes 02 %u 06 %u 07 %u 0A %u -> %s\n",
+                     (unsigned)(lr & ~1u), (lr & 1u) ? " (thumb)" : " (arm)",
+                     b2, b6, b7, bA,
+                     pass ? "true: the poll may post a result event"
+                          : "false: the caller pops without polling");
+    if (original) original();                        // exactly once, untouched
+}
+
+// THE REQUEST SIDE OF THAT COUNT, AND WHOEVER PROMISES TO LAND IT. A level sheet
+// request is three calls in a row, at 0x02035AE8 and 0x02035B68 (one function;
+// build/lb_lituse.py 0x02151F40 0xA found these two as the image's ONLY writes
+// that raise the count, and the port's hero-sheet path at :18329 as the only
+// other writer):
+//
+//   02035B04 ldrb r3,[r2,#0xa] / add r3,r3,#1 / 02035B18 strb r3,[r2,#0xa]  ; +1
+//   02035B30 bl  #0x200302c     ; r0 = 0x02036B8C (literal 0x02035C0C), r1 = the
+//                              ;   count's NEW value, r2 = 0
+//   02035B44 bl  #0x203266c     ; r0 = 2, r1 the sheet's name, r2 the palette,
+//                              ;   r3 = the callback object that call returned
+// (the second site is the same three: +1 at 0x02035B80, then 0x200302c at
+//  0x02035BAC and 0x203266c at 0x02035BC0 -- six other sheet makers in the level
+//  pass call those two functions but never touch this count.)
+//
+// FUN_0200302C(fn, ctx, out) allocates 0x1C bytes and initialises them through
+// FUN_02002FC8, which stores fn at +0x10 and ctx at +0x14. FUN_02003144(obj,arg)
+// -- the only runner the countdown has ever been seen through: LR 0x02003170 is
+// the instruction after its `blx r2` at 0x0200316C -- calls fn([obj+0x14],arg)
+// unless [obj+0x1A] says it already ran. So the countdown's r0 IS the request's
+// number, the count's value when that request raised it: the pairing below needs
+// no ordering guess.
+//
+// FUN_0203266C(2,name,palette,done) makes the sheet and hands it to
+// FUN_02031F58 -> FUN_02032090, which marks it loading, chains the request's
+// callback into the file read, and queues that read:
+//
+//   020320A0 strb r0(1),[r6,#0x89]        ; "still loading"
+//   020320E4 bl #0x200302c / 020320E8 str r0,[r6,#0x40]   ; fn 0x02032404, kept
+//                                                        ;   on the sheet
+//   020320FC bl #0x200302c                ; fn 0x0204CE90 on done+4 -- the
+//                                        ;   request's own callback, via the read
+//   02032118 bl #0x20efe80                ; the read itself
+//
+// A THIRD callback counts that byte down: FUN_0x02036BC0. Nothing branches to
+// it; its address is a word at 0x020353AC (build/lb_xref.py ptrs), in the level
+// sheet pass's own literal pool, so it is installed by pointer. Its ctx is an
+// object, not a number (it reads [ctx] and [ctx+4]), and like the countdown its
+// count-down is unconditional (0x02036C18..0x02036C24).
+//
+// Four observers (census-only) journal every request by that number and mark it
+// landed when its callback runs; the dump prints whatever never matched, and
+// reconciles the journal against the byte itself.
+constexpr uint32_t kLoadDoneCb1  = 0x02036B8Cu;   // == kSheetCountDown
+constexpr uint32_t kLoadDoneCb2  = 0x02036BC0u;   // arm: the other done callback
+constexpr uint32_t kLoadCbMake   = 0x0200302Cu;   // arm: make a callback object
+constexpr uint32_t kSheetMake    = 0x0203266Cu;   // arm: sheet(kind, name, pal, done)
+constexpr uint32_t kSheetReadGo  = 0x02032090u;   // arm: mark loading, queue the read
+constexpr unsigned kSheetLoadMax = 112u;          // a level asks for 35-51; bounded
+
+struct SheetLoad {
+    uint32_t cb = 0;         // the callback object the request made
+    uint32_t sheet = 0;      // the sheet built for it (0: none was made)
+    uint32_t fn = 0;         // which done callback was promised
+    uint32_t lr_cb = 0;      // the site right after the +1
+    uint32_t lr_sheet = 0;   // who called the sheet maker
+    uint32_t read = 0;       // what the read-queue call answered
+    unsigned n = 0;          // the count's value when this request raised it
+    unsigned kind = 0;       // the sheet's +0xC
+    char name[40] = {};
+    bool landed = false;
+};
+SheetLoad g_sheetload[kSheetLoadMax];
+unsigned g_sheetload_n, g_sheetload_over;         // requests past the journal
+unsigned g_cb_made_other;                         // callbacks made for other fns
+unsigned g_sheet_made, g_read_queued;
+unsigned g_countdown_unmatched;                   // landings with no request
+unsigned g_count_moves;                           // the count moved with no promise
+unsigned g_done2_grand, g_done2_zeroes, g_done2_unmatched;
+unsigned g_done2_last = 0xFFFFu;                  // count after the last such
+AiCallSite g_req_site[12], g_make_site[12];
+unsigned g_req_site_n, g_make_site_n;
+// The sheet-slot allocator's answers, tallied by caller (see spr_slot_census).
+AiCallSite g_slot_site[12];
+unsigned g_slot_site_n, g_slot_asked, g_slot_taken;
+// The mounted pass's raises that got no callback behind them: the count minus
+// the promises, matched one for one at the moment each ask was answered.
+unsigned g_mounted_leaks;
+unsigned g_mounted_asks;                  // and every ask that pass made
+
+static bool lb_census_ptr(uint32_t p) { return p >= 0x02000000u && p < 0x02400000u; }
+// The same read for anything in guest RAM, the ARM9 stack included -- it sits at
+// 0x027E0000-ish, above lb_census_ptr's range, and a caller's out argument lives
+// there. The range the rest of this file uses for a host-side read.
+static bool lb_census_ram(uint32_t p) { return p >= 0x02000000u && p < 0x02800000u; }
+
+static void ai_site_tally(AiCallSite* t, unsigned& n, unsigned cap, uint32_t lr) {
+    for (unsigned i = 0; i < n; ++i)
+        if (t[i].lr == (lr & ~1u)) { ++t[i].n; return; }
+    if (n < cap) { t[n++] = AiCallSite{lr & ~1u, 1u}; return; }
+    t[n - 1u].n += 1u;   // full: fold into the last; a new site is never lost
+}
+
+// A guest string in either form the cartridge uses: a char*, or a string object
+// with its data pointer at +8 (the way spr_string reads one, :17620). Printed
+// with whichever worked; nothing is claimed when neither does.
+static bool lb_census_chars(uint32_t p, char* out, size_t cap) {
+    if (!lb_census_ptr(p)) return false;
+    size_t i = 0;
+    for (; i + 1 < cap; ++i) {
+        const char c = (char)bus_read_u8(p + (uint32_t)i);
+        if (c == '\0') break;
+        if ((unsigned char)c < 0x20u || (unsigned char)c > 0x7Eu) return false;
+        out[i] = c;
+    }
+    out[i] = '\0';
+    return i > 0u;
+}
+static void lb_census_name(uint32_t a, char* out, size_t cap) {
+    out[0] = '\0';
+    if (lb_census_chars(a, out, cap)) return;
+    if (!lb_census_ptr(a)) return;
+    lb_census_chars(bus_read_u32(a + 8u), out, cap);
+}
+
+// The +1's promise: a callback whose fn counts the load byte down. r1 is the
+// count's value AFTER the increment -- both sites read it with `ldrb` right
+// after their `add r3,r3,#1`, and the port passes the new value the same way --
+// so the value before it is this one minus one.
+void ai_load_cb_make_observer(void) {
+    const bool on = ai_census_every() > 0;
+    void (*original)(void) = lb_dispatch_original(0, kLoadCbMake);
+    if (!on) { if (original) original(); return; }
+    const uint32_t fn = g_cpu.R[0], ctx = g_cpu.R[1], lr = g_cpu.R[14];
+    if (fn != kLoadDoneCb1 && fn != kLoadDoneCb2) {
+        ++g_cb_made_other;
+        if (original) original();                        // exactly once, untouched
+        return;
+    }
+    int slot = -1;
+    const unsigned expect = g_sheetload_n + 1u;   // this promise's number in the journal
+    if (g_sheetload_n < kSheetLoadMax) {
+        slot = (int)g_sheetload_n++;
+        g_sheetload[slot] = SheetLoad{};
+        g_sheetload[slot].fn = fn;
+        g_sheetload[slot].n = ctx;
+        g_sheetload[slot].lr_cb = lr & ~1u;
+        ai_site_tally(g_req_site, g_req_site_n, 12u, lr);
+    } else ++g_sheetload_over;
+    // The number the caller wrote is the byte's own value, so a number above the
+    // promises this journal holds means the byte was raised somewhere with no
+    // callback behind it -- an increment out of the sites that never reach this
+    // factory (build/lb_writes.py 0x02151F40 0xA lists all eight).
+    if (ctx > expect) {
+        ++g_count_moves;
+        std::fprintf(stderr, "[lb_aicensus] the count moved without a request: this caller wrote "
+                     "%u but the journal holds x%u promise(s) before it (raised at %08X%s)\n",
+                     ctx, g_sheetload_n - 1u,
+                     (unsigned)(lr & ~1u), (lr & 1u) ? " (thumb)" : " (arm)");
+        std::fflush(stderr);
+    }
+    if (original) original();                            // exactly once, untouched
+    if (slot >= 0) {
+        static unsigned n = 0;
+        if (n++ < 64u)
+            std::fprintf(stderr, "[lb_aicensus] sheet load requested: #%u count %u -> %u, done "
+                         "%08X, raised at %08X%s\n",
+                         g_sheetload[slot].n, ctx - 1u, ctx, (unsigned)fn,
+                         (unsigned)(lr & ~1u), (lr & 1u) ? " (thumb)" : " (arm)");
+    }
+}
+
+// The sheet the request was for, and its name. Everything here is read BEFORE
+// the call: a post-call read of r0 is the register the recompiler keeps to
+// itself, and a first pass at this trusted it -- it printed sheet 00000000 for
+// requests whose sheets were plainly loaded. The object itself is what names the
+// request: FUN_0203266C(2, name, palette, done) carries the request's callback
+// in r3, and that object holds fn at +0x10 and the request's number at +0x14.
+// A sheet made by one of the sites that never raise this count stays out.
+void ai_sheet_make_observer(void) {
+    const bool on = ai_census_every() > 0;
+    void (*original)(void) = lb_dispatch_original(0, kSheetMake);
+    if (!on) { if (original) original(); return; }
+    const uint32_t name = g_cpu.R[1], cb = g_cpu.R[3], lr = g_cpu.R[14];
+    char nm[40];
+    lb_census_name(name, nm, sizeof nm);
+    int slot = -1;
+    if (lb_census_ptr(cb)) {
+        const uint32_t fn = bus_read_u32(cb + 0x10u), n = bus_read_u32(cb + 0x14u);
+        for (int i = (int)g_sheetload_n - 1; i >= 0; --i)
+            if (g_sheetload[i].sheet == 0u && g_sheetload[i].fn == fn &&
+                g_sheetload[i].n == n) { slot = i; break; }
+    }
+    if (slot >= 0) {
+        ai_site_tally(g_make_site, g_make_site_n, 12u, lr);
+        ++g_sheet_made;
+        std::snprintf(g_sheetload[slot].name, sizeof g_sheetload[slot].name, "%s", nm);
+    }
+    if (original) original();                            // exactly once, untouched
+    if (slot < 0) return;
+    static unsigned n = 0;
+    if (n++ < 64u)
+        std::fprintf(stderr, "[lb_aicensus]   for #%u: a sheet was made for it, name \"%s\", "
+                     "from %08X%s\n",
+                     g_sheetload[slot].n, nm[0] ? nm : "(unreadable)",
+                     (unsigned)(lr & ~1u), (lr & 1u) ? " (thumb)" : " (arm)");
+}
+
+// The pass that raises the count BEFORE it asks for a slot: FUN_0x02035028, the
+// level's mounted-loader pass, entered by `bl #0x2035028` from 0x02035F9C and by
+// `b #0x2035028` from 0x020354F2. Its order is the opposite of the eight request
+// sites inside FUN_0x020353B4, and that is what can leak the count:
+//
+//   020351D0 bl #0x202de80        ; a slot of the wanted kind already?
+//   020351D4 cmp r0,#0 / 020351D8 bne #0x203530c        ; found: nothing happens
+//   020351DC ldrb r0,[r4,#0xa] ... 020351EC strb r0,[r4,#0xa]  ; RAISE, +1
+//   02035204 bl #0x202df64 / 0203520C beq #0x2035288    ; still nothing found
+//   ...
+//   020352AC bl #0x202dd18        ; now ask the allocator for a slot
+//   020352B4 ldr r0,[sl] / cmp r0,#0 / 020352BC bne #0x2035304
+//                                  ; a FILLED answer: the callback (020352E0) and
+//                                  ;   the sheet (020352F4) are both skipped -- the
+//                                  ;   +1 above stands with nothing to count it down
+//
+// Entry and exit together say whether this pass moved the count without a request
+// behind it; the two helpers below say which way it branched.
+constexpr uint32_t kMountedPass = 0x02035028u;    // arm: the mounted loader's pass
+constexpr uint32_t kMountedFind = 0x0202DE80u;    // arm: called only from 0x020351D0
+constexpr uint32_t kMountedFind2 = 0x0202DF64u;   // arm: called only from 0x02035204
+unsigned g_mounted_passes;
+
+// Both helpers walk the sheet table for a slot of the wanted kind and answer 1
+// with the sheet through an out pointer, or 0. Called from one site each, both
+// inside the pass, so a line per call is cheap and says which lookup ran.
+//
+// The answer register cannot be read here -- after original() the recompiler
+// keeps the result in its own C local, and a first pass at this printed heap
+// pointers where the guest had 0 and 1. The out pointer is read instead:
+// FUN_0x0202DE80 answers through the caller's first stack argument (the word at
+// [sp] on entry, which the caller sets to sp+0x28 at 0x020351AC/0x020351B0), and
+// FUN_0x0202DF64 through r3. What that pointer holds is the record's slot word,
+// which is 0 for a record with nothing mounted yet -- so an unchanged 0 does NOT
+// prove "not mounted": a found slot can answer 0 too. The verdict itself is read
+// at the two branch sites below, where r0 is the helper's own answer. Note the
+// stack the out pointer is on: 0x027E0000-ish, above the range lb_census_ptr
+// accepts, so these reads use lb_census_ram.
+void ai_mounted_find_observer(void) {
+    const bool on = ai_census_every() > 0;
+    void (*original)(void) = lb_dispatch_original(0, kMountedFind);
+    if (!on) { if (original) original(); return; }
+    const uint32_t r0 = g_cpu.R[0], r1 = g_cpu.R[1], kind = g_cpu.R[2], r3 = g_cpu.R[3];
+    const uint32_t lr = g_cpu.R[14], sp = g_cpu.R[13];
+    const uint32_t outp = lb_census_ram(sp) ? bus_read_u32(sp) : 0u;   // the caller's out slot
+    const unsigned before = (unsigned)bus_read_u8(kLoadCtlBlock + 0x0Au);
+    const uint32_t was = lb_census_ram(outp) ? bus_read_u32(outp) : 0xFFFFFFFFu;
+    if (original) original();                        // exactly once, untouched
+    const uint32_t now = lb_census_ram(outp) ? bus_read_u32(outp) : 0xFFFFFFFFu;
+    static unsigned n = 0;
+    if (n++ < 12u)
+        std::fprintf(stderr, "[lb_aicensus] the pass made its first lookup: kind %u, records %08X, "
+                     "index %u, needle %08X, answers through %08X which went %08X -> %08X; count "
+                     "02151F40+0A now %u (from %08X)%s\n",
+                     kind, (unsigned)r0, (unsigned)r1, (unsigned)r3, (unsigned)outp,
+                     (unsigned)was, (unsigned)now, before, (unsigned)(lr & ~1u),
+                     (was != now || now) ? " -- it wrote an answer" : "");
+    std::fflush(stderr);
+}
+
+// THE VERDICT, INFERRED -- and why it has to be. A hook in this runner only
+// works at a function entry: an observer placed at an instruction in the middle
+// of a function either never fires or re-enters itself (measured: an observer at
+// 0x020351D4 printed the same line 84 times with the count frozen, and the pass
+// never reached its second lookup; the working mid-file "site" hook at 0x02036B8C
+// is in fact a function entry, right after the preceding literal pool). So the
+// answer the pass branches on at 0x020351D4 is not readable from here.
+//
+// It does not have to be. The two lookups and the raise are in a straight line,
+// and the second lookup at 0x0202DF64 is reached on one path only -- the one that
+// has already raised the count (0x020351D8 not taken -> 0x020351DC..0x020351EC
+// raise -> 0x02035204 second lookup). So the entry of the second lookup, with the
+// count one higher than the first lookup printed it, IS the record that this
+// iteration raised: seen in four armies for index 3 only (build/logs/probe-sheet4c.log,
+// probe-sheet4e.log), and for no index with three armies or with the sprite pool
+// off. Neither lookup's own answer register is read -- the post-call register is
+// the thing this pass has been shown not to bracket.
+void ai_mounted_find2_observer(void) {
+    const bool on = ai_census_every() > 0;
+    void (*original)(void) = lb_dispatch_original(0, kMountedFind2);
+    if (!on) { if (original) original(); return; }
+    const uint32_t r0 = g_cpu.R[0], r1 = g_cpu.R[1], kind = g_cpu.R[2], outp = g_cpu.R[3];
+    const uint32_t lr = g_cpu.R[14];
+    const unsigned before = (unsigned)bus_read_u8(kLoadCtlBlock + 0x0Au);
+    const uint32_t was = lb_census_ram(outp) ? bus_read_u32(outp) : 0xFFFFFFFFu;
+    if (original) original();                        // exactly once, untouched
+    const uint32_t now = lb_census_ram(outp) ? bus_read_u32(outp) : 0xFFFFFFFFu;
+    static unsigned n = 0;
+    if (n++ < 12u)
+        std::fprintf(stderr, "[lb_aicensus] the pass made its second lookup: kind %u, records %08X, "
+                     "index %u, answers through %08X which went %08X -> %08X; count 02151F40+0A "
+                     "now %u (from %08X)%s\n",
+                     kind, (unsigned)r0, (unsigned)r1, (unsigned)outp, (unsigned)was, (unsigned)now,
+                     before, (unsigned)(lr & ~1u),
+                     (was != now || now) ? " -- it wrote an answer" : "");
+    std::fflush(stderr);
+}
+
+// THE SCAN, AND WHY THE FOURTH ITEM'S LOOKUP CANNOT SUCCEED. All three scans (the
+// two lookups and the allocator) start either at slot 0 or at 11 x a record
+// number, and the table is 33 wide -- three bands of 11, room for three armies'
+// sheet sets and no more:
+//
+//   0202DEE4 bl  #0x20a186c        ; the sheet manager
+//   0202DEE8 ldr r0,[r0,#0x74]     ; how many records it holds
+//   0202DEEC cmp r0,#0
+//   0202DEF0 moveq ip,#0           ; none: scan the whole table
+//   0202DEF4 movne r0,#0xb
+//   0202DEF8 mulne ip,r5,r0        ; some: start at that index's band, 11 x index
+//   0202DEFC cmp ip,#0x21
+//   0202DF00 bge #0x202df50        ; at or past 33: answer "not mounted", scan nothing
+//   0202DF44 add ip,ip,#1 / 0202DF48 cmp ip,#0x21 / 0202DF4C blt #0x202df14
+//
+// The scan runs to the end of the table however it starts, so indices 0, 1 and 2
+// (bands 0, 11, 22) still see every slot from their band on; index 3 starts at 33
+// and inspects nothing at all. That is the fourth item's lookup answering
+// "not mounted" in the four-army boots, and the second lookup's and the allocator's
+// start follows the same rule (0x0202DFC8 mulne r2,r6,#0xb, 0x0202DD98 mul r0,r1,#0xb).
+
+void ai_mounted_pass_observer(void) {
+    const bool on = ai_census_every() > 0;
+    void (*original)(void) = lb_dispatch_original(0, kMountedPass);
+    if (!on) { if (original) original(); return; }
+    const uint32_t lr = g_cpu.R[14];
+    ++g_mounted_passes;
+    const unsigned before = (unsigned)bus_read_u8(kLoadCtlBlock + 0x0Au);
+    const unsigned asks0 = g_slot_asked, req0 = g_sheetload_n;
+    std::fprintf(stderr, "[lb_aicensus] the mounted loader's pass ran from %08X%s: count "
+                 "02151F40+0A now %u, requests journaled so far x%u\n",
+                 (unsigned)(lr & ~1u), (lr & 1u) ? " (thumb)" : " (arm)",
+                 before, req0);
+    std::fflush(stderr);
+    if (original) original();                        // exactly once, untouched
+    const unsigned after = (unsigned)bus_read_u8(kLoadCtlBlock + 0x0Au);
+    const int inside = (int)g_sheetload_n - (int)req0;
+    std::fprintf(stderr, "[lb_aicensus] the pass ended: count %u -> %u, %d slot ask(s) inside, "
+                 "%d request(s) journaled inside%s\n",
+                 before, after, (int)g_slot_asked - (int)asks0, inside,
+                 (int)after - (int)before > inside
+                     ? " -- THE COUNT ROSE WITHOUT A PROMISE BEHIND IT" : "");
+    std::fflush(stderr);
+}
+
+// The read itself: FUN_02032090(sheet, name, done) -- reached from the sheet
+// maker through FUN_02031F58, and the first place the sheet object and the
+// request's callback are both in hand. r0 is the sheet, r2 the callback: this is
+// where the journal learns which sheet a request is waiting on. A request with a
+// sheet made but no line here is one whose read was never queued.
+void ai_sheet_read_observer(void) {
+    const bool on = ai_census_every() > 0;
+    void (*original)(void) = lb_dispatch_original(0, kSheetReadGo);
+    if (!on) { if (original) original(); return; }
+    const uint32_t sheet = g_cpu.R[0], name = g_cpu.R[1], cb = g_cpu.R[2], lr = g_cpu.R[14];
+    int slot = -1;
+    if (lb_census_ptr(cb)) {
+        const uint32_t fn = bus_read_u32(cb + 0x10u), n = bus_read_u32(cb + 0x14u);
+        for (int i = (int)g_sheetload_n - 1; i >= 0; --i)
+            if (g_sheetload[i].sheet == 0u && g_sheetload[i].fn == fn &&
+                g_sheetload[i].n == n) { slot = i; break; }
+    }
+    if (slot >= 0) {
+        g_sheetload[slot].sheet = sheet;
+        if (!g_sheetload[slot].name[0]) {
+            char nm[40];
+            lb_census_name(name, nm, sizeof nm);
+            std::snprintf(g_sheetload[slot].name, sizeof g_sheetload[slot].name, "%s", nm);
+        }
+        if (lb_census_ptr(sheet)) g_sheetload[slot].kind = bus_read_u32(sheet + 0xCu);
+    } else if (lb_census_ptr(sheet)) {
+        // the same sheet loaded again (a later picture, not a level request)
+        for (int i = (int)g_sheetload_n - 1; i >= 0; --i)
+            if (g_sheetload[i].sheet == sheet) { slot = i; break; }
+    }
+    ++g_read_queued;
+    if (slot >= 0) {
+        g_sheetload[slot].read = (uint32_t)bus_read_u8(sheet + 0x89u);   // loading?
+        static unsigned n = 0;
+        if (n++ < 64u)
+            std::fprintf(stderr, "[lb_aicensus]   for #%u: its read was queued, sheet %08X "
+                         "kind %u name \"%s\", +89 (loading) now %u, from %08X%s\n",
+                         g_sheetload[slot].n, (unsigned)sheet, g_sheetload[slot].kind,
+                         g_sheetload[slot].name, (unsigned)bus_read_u8(sheet + 0x89u),
+                         (unsigned)(lr & ~1u), (lr & 1u) ? " (thumb)" : " (arm)");
+    }
+    if (original) original();                            // exactly once, untouched
+}
+
+// The pointer-installed one. Nothing in the image branches here, so this is the
+// only way to see it: if the journal never records it being installed AND this
+// never runs, both halves of that path are absent, not just the landing.
+void ai_sheet_done2_observer(void) {
+    const bool on = ai_census_every() > 0;
+    void (*original)(void) = lb_dispatch_original(0, kLoadDoneCb2);
+    if (!on) { if (original) original(); return; }
+    const uint32_t ctx = g_cpu.R[0], lr = g_cpu.R[14];
+    const unsigned before = (unsigned)bus_read_u8(kLoadCtlBlock + 0x0Au);
+    int slot = -1;
+    for (int i = (int)g_sheetload_n - 1; i >= 0; --i)
+        if (g_sheetload[i].fn == kLoadDoneCb2 && !g_sheetload[i].landed) { slot = i; break; }
+    if (original) original();                            // exactly once, untouched
+    ++g_done2_grand;
+    const unsigned after = (unsigned)bus_read_u8(kLoadCtlBlock + 0x0Au);
+    g_done2_last = after;
+    if (after == 0u) ++g_done2_zeroes;
+    if (slot >= 0) g_sheetload[slot].landed = true; else ++g_done2_unmatched;
+    static unsigned n = 0;
+    if (n++ < 40u)
+        std::fprintf(stderr, "[lb_aicensus] the pointer-installed done callback ran: ctx %08X, "
+                     "block byte 0A %u -> %u, from %08X%s (%s)\n",
+                     (unsigned)ctx, before, after,
+                     (unsigned)(lr & ~1u), (lr & 1u) ? " (thumb)" : " (arm)",
+                     slot >= 0 ? "matched a request" : "no request of ours");
+}
+
+// One load landing. r0 is the request's number (see above), so this is also the
+// completion half of the journal.
+void ai_sheet_countdown_observer(void) {
+    const bool on = ai_census_every() > 0;
+    void (*original)(void) = lb_dispatch_original(0, kSheetCountDown);
+    if (!on) { if (original) original(); return; }
+    const uint32_t lr = g_cpu.R[14];
+    const uint32_t req = g_cpu.R[0];               // the ctx: this request's number
+    const unsigned before = (unsigned)bus_read_u8(kLoadCtlBlock + 0x0Au);
+    int slot = -1;
+    for (int i = (int)g_sheetload_n - 1; i >= 0; --i)
+        if (g_sheetload[i].fn == kLoadDoneCb1 && !g_sheetload[i].landed &&
+            g_sheetload[i].n == req) { slot = i; break; }
+    if (original) original();                        // exactly once, untouched
+    ++g_countdown_grand;
+    const unsigned after = (unsigned)bus_read_u8(kLoadCtlBlock + 0x0Au);
+    g_countdown_last = after;
+    if (after == 0u) ++g_countdown_zeroes;
+    if (slot >= 0) g_sheetload[slot].landed = true; else ++g_countdown_unmatched;
+    static unsigned n = 0;
+    if (n++ < 96u)          // a level asks for up to 51; the four-army boot fills it
+        std::fprintf(stderr, "[lb_aicensus] a level load landed from %08X%s: request #%u, "
+                     "block byte 0A %u -> %u%s\n",
+                     (unsigned)(lr & ~1u), (lr & 1u) ? " (thumb)" : " (arm)",
+                     (unsigned)req, before, after,
+                     slot >= 0 ? "" : " -- no request of ours in the journal");
+}
+
+void ai_event_probe(void) {
+    const uint32_t r0 = g_cpu.R[0], r1 = g_cpu.R[1], lr = g_cpu.R[14];
+    const bool ram = r1 >= 0x02000000u && r1 < 0x02400000u;
+    const unsigned type = ram ? (unsigned)bus_read_u32(r1 + 0xcu) : 0xFFFFu;
+    const unsigned cmd  = ram ? (unsigned)bus_read_u32(r1 + 0x104u) : 0xFFFFu;
+    unsigned slot = 16u;
+    for (unsigned i = 0; i < g_aievent_site_n; ++i)
+        if (g_aievent_site[i].lr == (lr & ~1u)) { slot = i; break; }
+    if (slot == 16u && g_aievent_site_n < 16u) {
+        slot = g_aievent_site_n;
+        g_aievent_site[g_aievent_site_n++] = AiCallSite{lr & ~1u, 0u};
+    }
+    if (slot < 16u) ++g_aievent_site[slot].n;
+    struct Key { uint32_t obj; unsigned cmd; };
+    static Key said[48];
+    static unsigned n = 0;
+    bool known = false;
+    for (unsigned i = 0; i < n && !known; ++i) known = said[i].obj == r1 && said[i].cmd == cmd;
+    if (!known && n < 48u) {
+        said[n++] = Key{r1, cmd};
+        std::fprintf(stderr, "[lb_aicensus] AI event: param %08X type %X command %X fired from "
+                     "%08X%s; r0 %08X; param[+0]%08X [+4]%08X [+8]%08X [+0x100]%08X [+0x108]%08X\n",
+                     (unsigned)r1, type, cmd,
+                     (unsigned)(lr & ~1u), (lr & 1u) ? " (thumb)" : " (arm)",
+                     (unsigned)r0,
+                     ram ? (unsigned)bus_read_u32(r1) : 0u,
+                     ram ? (unsigned)bus_read_u32(r1 + 4u) : 0u,
+                     ram ? (unsigned)bus_read_u32(r1 + 8u) : 0u,
+                     ram ? (unsigned)bus_read_u32(r1 + 0x100u) : 0u,
+                     ram ? (unsigned)bus_read_u32(r1 + 0x108u) : 0u);
+        std::fflush(stderr);
+    }
+}
+
+void ai_start_observer(void) {
+    uint32_t obj = 0u, lr = 0u;
+    unsigned st = 0xFFFFu;
+    const bool on = ai_census_every() > 0;
+    if (on) {
+        obj = g_cpu.R[0];
+        lr = g_cpu.R[14];
+        const bool ram = obj >= 0x02000000u && obj < 0x02400000u;
+        st = ram ? (unsigned)bus_read_u32(obj + 0x104u) : 0xFFFFu;
+        if (st == 4u) ++g_aistate_grand[0];
+        else if (st == 0x12u) ++g_aistate_grand[1];
+        else if (st == 0x17u) ++g_aistate_grand[2];
+        else ++g_aistate_other;
+        if (g_aistate_n < 64u) g_aistate_seq[g_aistate_n++] = st;   // the walk, in order
+        unsigned slot = 16u;
+        for (unsigned i = 0; i < g_aistate_site_n; ++i)
+            if (g_aistate_site[i].lr == (lr & ~1u)) { slot = i; break; }
+        if (slot == 16u && g_aistate_site_n < 16u) {
+            slot = g_aistate_site_n;
+            g_aistate_site[g_aistate_site_n++] = AiCallSite{lr & ~1u, 0u};
+        }
+        if (slot < 16u) ++g_aistate_site[slot].n;
+        struct Key { uint32_t obj; unsigned st; };
+        static Key said[40];
+        static unsigned n = 0;
+        bool known = false;
+        for (unsigned i = 0; i < n && !known; ++i) known = said[i].obj == obj && said[i].st == st;
+        if (!known && n < 40u) {
+            said[n++] = Key{obj, st};
+            std::fprintf(stderr, "[lb_aicensus] AI state machine: object %08X state %X (%s) "
+                         "called from %08X%s; r1 %08X r2 %08X r3 %08X; "
+                         "obj[+0]%08X [+4]%08X [+0x1C]%02X [+0x20]%02X\n",
+                         (unsigned)obj, st,
+                         st == 4u ? "make the AI objects, four slots"
+                                  : st == 0x12u ? "case 0x12"
+                                  : st == 0x17u ? "install the update task" : "no case",
+                         (unsigned)(lr & ~1u), (lr & 1u) ? " (thumb)" : " (arm)",
+                         (unsigned)g_cpu.R[1], (unsigned)g_cpu.R[2], (unsigned)g_cpu.R[3],
+                         ram ? (unsigned)bus_read_u32(obj) : 0u,
+                         ram ? (unsigned)bus_read_u32(obj + 4u) : 0u,
+                         ram ? (unsigned)bus_read_u8(obj + 0x1cu) : 0u,
+                         ram ? (unsigned)bus_read_u8(obj + 0x20u) : 0u);
+            std::fflush(stderr);
+        }
+    }
+    void (*original)(void) = lb_dispatch_original(0, kAiStartFn);
+    if (original) original();
+    // The state machine NEVER writes [obj+0x104]: 0x0208AF58..0x0208AFF0 only
+    // reads it and branches on 4 / 0x12 / 0x17. So whatever advances the walk
+    // does it outside this call. Read the field again and report a move with
+    // the caller beside it -- that is what points at the writer.
+    if (on && st != 0xFFFFu) {
+        const unsigned after = (unsigned)bus_read_u32(obj + 0x104u);
+        if (after != st) {
+            static unsigned moved_n = 0;
+            if (moved_n++ < 40u)
+                std::fprintf(stderr, "[lb_aicensus] AI state machine: object %08X state %X -> %X "
+                             "ACROSS the call from %08X%s\n",
+                             (unsigned)obj, st, after,
+                             (unsigned)(lr & ~1u), (lr & 1u) ? " (thumb)" : " (arm)");
+            std::fflush(stderr);
+        }
+    }
+}
+
+// The scheduler call the state machine makes for the update pass. FUN_02089DE4
+// is the game's general add-a-task entry and has other callers, so every call
+// is reported WITH its own return address rather than filtered by it: an earlier
+// version filtered on LR == 0x0208AFE4 and counted nothing at all in either
+// boot, because this hook was registered with the THUMB mode flag for an ARM
+// function and was therefore never dispatched.
+void ai_task_reg_observer(void) {
+    const bool want = ai_census_every() > 0;
+    const uint32_t lr = want ? g_cpu.R[14] : 0u;
+    const uint32_t fn = want ? g_cpu.R[0] : 0u;
+    const uint32_t a1 = want ? g_cpu.R[1] : 0u, a2 = want ? g_cpu.R[2] : 0u;
+    void (*original)(void) = lb_dispatch_original(0, kTaskRegFn);
+    if (original) original();
+    if (!want) return;
+    const uint32_t handle = g_cpu.R[0];
+    ++g_taskreg_grand[handle ? 0u : 1u];
+    if ((lr & ~1u) == kTaskRegRet) ++g_taskreg_from_sm;
+    unsigned i = 0;
+    for (; i < g_taskreg_site_n; ++i)
+        if (g_taskreg_site[i].lr == (lr & ~1u) && g_taskreg_site[i].fn == fn) break;
+    if (i == g_taskreg_site_n && g_taskreg_site_n < 24u)
+        g_taskreg_site[g_taskreg_site_n++] = TaskRegSite{lr & ~1u, fn, 0u};
+    if (i < 24u) ++g_taskreg_site[i].n;
+    static unsigned n = 0;
+    if (n++ < 12u)
+        std::fprintf(stderr, "[lb_aicensus] task add: function %08X arg %08X third %u "
+                     "called from %08X%s -> handle %08X\n",
+                     (unsigned)fn, (unsigned)a1, (unsigned)a2,
+                     (unsigned)(lr & ~1u), (lr & 1u) ? " (thumb)" : " (arm)",
+                     (unsigned)handle);
+}
+
+// True for the addresses the census hooks for its own sake, so the registration
+// loop can leave them out unless LB_AI_CENSUS is set.
+bool ai_census_only_addr(uint32_t a) {
+    if (a == kAiQueueBuild) return true;
+    if (a == kAiPhaseDriver || a == kAiThinkFn || a == kAiTeamOfId) return true;
+    if (a == kAiUpdateLoop || a == kAiLoopGate) return true;
+    if (a == kAiStartFn || a == kTaskRegFn) return true;
+    if (a == kEventDrain || a == kEventPop) return true;
+    if (a == kEventPost) return true;
+    if (a == kCgeStageAdvancer) return true;
+    if (a == kLoadGatePoll || a == kSheetCountDown) return true;
+    if (a == kLoadReadyTest) return true;
+    if (a == kLoadCbMake || a == kSheetMake) return true;
+    if (a == kSheetReadGo || a == kLoadDoneCb2) return true;
+    if (a == kMountedPass || a == kMountedFind || a == kMountedFind2) return true;
+    if (a == kCgeCtor) return true;
+    for (unsigned i = 0; i < kAiAskCount; ++i) if (kAiAskAddr[i] == a) return true;
+    return false;
+}
+
 static void ai_census_tick(void) {
     const int every = ai_census_every();
     if (every <= 0) return;
     static unsigned tick = 0;
     if ((++tick % (unsigned)every) != 0u) return;
-    auto ram = [](uint32_t p) { return p >= 0x02000000u && p < 0x02400000u; };
+    const auto ram = [](uint32_t p) { return p >= 0x02000000u && p < 0x02400000u; };
+
+    // What the planners ASKED FOR since the last tick, and since the boot. This
+    // comes FIRST and reads no game memory on its own: a match in which the
+    // entity pool cannot be found still has to answer "did any army reach its
+    // queue call", otherwise an empty log would prove nothing at all.
+    //
+    // "NO build request of any kind" is the answer to "did the AI reach its
+    // build tick at all"; a kind that is asked for and never appears is a
+    // different bug, with a different address to look at. The tick is ~600
+    // frames apart, so this is not a hot line: the whole 35-second four-army
+    // boot prints it three times.
+    bool any = false;
+    for (unsigned o = 0; o < kAiCensusOwners; ++o) {
+        char buf[256];
+        int b = 0;
+        for (unsigned kind = 0; kind < kAiCensusKinds && b < (int)sizeof buf - 16; ++kind)
+            if (g_aiq_tick[o][kind]) {
+                any = true;
+                b += std::snprintf(buf + b, sizeof buf - (size_t)b, " kind%u x%u",
+                                   kind, g_aiq_tick[o][kind]);
+            }
+        if (b) std::fprintf(stderr, "[lb_aicensus] owner %u queued since last tick:%s\n", o, buf);
+    }
+    if (!any) std::fprintf(stderr, "[lb_aicensus] NO build request of any kind since the last tick\n");
+    for (unsigned o = 0; o < kAiCensusOwners; ++o)
+        for (unsigned kind = 0; kind < kAiCensusKinds; ++kind) g_aiq_tick[o][kind] = 0u;
+
+    // The decision paths that lead to a request. Read with the line above:
+    // hits with no request is a build path that goes nowhere; no hits and no
+    // request is an AI that is not deciding at all.
+    {
+        char line[200];
+        int k = std::snprintf(line, sizeof line, "[lb_aicensus] AI decision paths since last tick:");
+        for (unsigned i = 0; i < kAiLiveCount && k < (int)sizeof line - 24; ++i) {
+            k += std::snprintf(line + k, sizeof line - (size_t)k, " %s x%u",
+                               kAiLiveName[i], g_ailive_tick[i]);
+            g_ailive_tick[i] = 0u;
+        }
+        std::fprintf(stderr, "%s\n", line);
+    }
+    static unsigned ailive_shown[kAiLiveCount];
+    bool ailive_moved = false;
+    for (unsigned i = 0; i < kAiLiveCount; ++i)
+        if (g_ailive_grand[i] != ailive_shown[i]) { ailive_moved = true; break; }
+    if (ailive_moved) {
+        char line[200];
+        int k = std::snprintf(line, sizeof line, "[lb_aicensus] AI decision paths since boot:");
+        for (unsigned i = 0; i < kAiLiveCount && k < (int)sizeof line - 24; ++i) {
+            ailive_shown[i] = g_ailive_grand[i];
+            k += std::snprintf(line + k, sizeof line - (size_t)k, " %s x%u",
+                               kAiLiveName[i], g_ailive_grand[i]);
+        }
+        std::fprintf(stderr, "%s\n", line);
+    }
+    // One rung up from the queue call: did the functions that make the requests
+    // even run?
+    {
+        char line[400];
+        int k = std::snprintf(line, sizeof line, "[lb_aicensus] build requesters since last tick:");
+        for (unsigned i = 0; i < kAiAskCount && k < (int)sizeof line - 24; ++i) {
+            k += std::snprintf(line + k, sizeof line - (size_t)k, " %s x%u",
+                               kAiAskName[i], g_aiask_tick[i]);
+            g_aiask_tick[i] = 0u;
+        }
+        std::fprintf(stderr, "%s\n", line);
+    }
+    static unsigned ask_shown[kAiAskCount];
+    bool ask_moved = false;
+    for (unsigned i = 0; i < kAiAskCount; ++i)
+        if (g_aiask_grand[i] != ask_shown[i]) { ask_moved = true; break; }
+    if (ask_moved) {
+        char line[400];
+        int k = std::snprintf(line, sizeof line, "[lb_aicensus] build requesters since boot:");
+        for (unsigned i = 0; i < kAiAskCount && k < (int)sizeof line - 24; ++i) {
+            ask_shown[i] = g_aiask_grand[i];
+            k += std::snprintf(line + k, sizeof line - (size_t)k, " %s x%u",
+                               kAiAskName[i], g_aiask_grand[i]);
+        }
+        std::fprintf(stderr, "%s\n", line);
+    }
+
+    // Two rungs above those: the phase driver, and which masked phase each pass
+    // took. This is what separates "the AI's pass never happens" from "the pass
+    // happened and chose a phase that is not production or planning".
+    {
+        char line[300];
+        int k = std::snprintf(line, sizeof line, "[lb_aicensus] AI passes since last tick: driver x%u",
+                              g_aiphase_tick);
+        for (unsigned m = 0; m < 16u && k < (int)sizeof line - 20; ++m)
+            if (g_aithink_tick[m])
+                k += std::snprintf(line + k, sizeof line - (size_t)k, " mask%u x%u", m, g_aithink_tick[m]);
+        std::fprintf(stderr, "%s\n", line);
+        g_aiphase_tick = 0u;
+        for (unsigned m = 0; m < 16u; ++m) g_aithink_tick[m] = 0u;
+    }
+    static unsigned pass_shown, think_shown[16];
+    bool pass_moved = g_aiphase_grand != pass_shown;
+    for (unsigned m = 0; m < 16u && !pass_moved; ++m)
+        if (g_aithink_grand[m] != think_shown[m]) pass_moved = true;
+    if (pass_moved) {
+        char line[300];
+        int k = std::snprintf(line, sizeof line, "[lb_aicensus] AI passes since boot: driver x%u",
+                              pass_shown = g_aiphase_grand);
+        for (unsigned m = 0; m < 16u && k < (int)sizeof line - 20; ++m) {
+            if (!g_aithink_grand[m]) continue;
+            think_shown[m] = g_aithink_grand[m];
+            k += std::snprintf(line + k, sizeof line - (size_t)k, " mask%u x%u", m, g_aithink_grand[m]);
+        }
+        std::fprintf(stderr, "%s\n", line);
+    }
+    // And the predicate both of them open with: did it hand back a team, or 0?
+    std::fprintf(stderr, "[lb_aicensus] team lookup since boot: driver asked x%u (team x%u, none x%u); "
+                 "think asked x%u (team x%u, none x%u)\n",
+                 g_aigate_grand[0][0], g_aigate_grand[1][0], g_aigate_grand[2][0],
+                 g_aigate_grand[0][1], g_aigate_grand[1][1], g_aigate_grand[2][1]);
+    // One rung above the driver: the update pass and its opening gate. With a
+    // driver count of zero, these two say whether the pass ran at all.
+    std::fprintf(stderr, "[lb_aicensus] AI update pass since boot: ran x%u; opening gate answered "
+                 "0 x%u / a pointer x%u\n",
+                 g_ailoop_grand, g_ailoop_gate[0], g_ailoop_gate[1]);
+    // And the rung above that: the AI module's state machine, and whether it
+    // ever installed the task the update pass runs on. Case 4 makes the AI
+    // objects; case 0x17 is the one that makes them move.
+    std::fprintf(stderr, "[lb_aicensus] AI state machine since boot: state 4 x%u, state 0x12 x%u, "
+                 "state 0x17 x%u, other x%u; task adds x%u (handle) / x%u (none), of which "
+                 "from the state machine x%u\n",
+                 g_aistate_grand[0], g_aistate_grand[1], g_aistate_grand[2], g_aistate_other,
+                 g_taskreg_grand[0], g_taskreg_grand[1], g_taskreg_from_sm);
+    // Two rungs above THAT: the queue the event drain feeds from. Every event
+    // the drain popped, with its type and the command the AI's state machine
+    // would switch on, in the order they came off the list. This is the line
+    // that separates "the command was never queued" from "it was queued and the
+    // AI's registration never received it".
+    std::fprintf(stderr, "[lb_aicensus] event drain since boot: passes x%u, events popped x%u, "
+                 "empty pops x%u; for the AI (type 0xD) x%u, (type 0xF) x%u\n",
+                 g_eventq_drain_grand, g_eventq_pop_grand, g_eventq_empty,
+                 g_eventq_ai[0], g_eventq_ai[1]);
+    {
+        static unsigned q_shown;
+        if (g_eventq_n != q_shown) {
+            q_shown = g_eventq_n;
+            char buf[700];
+            int k = std::snprintf(buf, sizeof buf, "[lb_aicensus] events the drain popped, "
+                                  "type 0xD/0xF only, as type.command:");
+            for (unsigned i = 0; i < g_eventq_n && k < (int)sizeof buf - 12; ++i)
+                k += std::snprintf(buf + k, sizeof buf - (size_t)k, " %X.%02X",
+                                   g_eventq_seq[i] >> 8, g_eventq_seq[i] & 0xFFu);
+            std::fprintf(stderr, "%s\n", buf);
+        }
+    }
+    // How many CreateGameEvent walks the match starts, and from where.
+    std::fprintf(stderr, "[lb_aicensus] CreateGameEvent constructors since boot: x%u\n",
+                 g_cge_ctor_grand);
+    // The post boundary under the constructor: what the round actually handed the
+    // queue. "Constructed 22, posted 22" and "constructed 22, posted 4" are
+    // different bugs at different addresses.
+    std::fprintf(stderr, "[lb_aicensus] event posts since boot: x%u, CreateGameEvent x%u "
+                 "(inside a stage-advancer call x%u, outside one x%u), CreateGameResultEvent x%u, "
+                 "not appended to the queue x%u\n",
+                 g_post_grand, g_post_cge, g_post_inside_adv, g_post_outside_adv,
+                 g_post_result, g_post_notqueued);
+    {
+        // One block, printed whenever a new stage event is posted, so the poster
+        // counts printed with it are the counts as of that moment -- printing
+        // them once when a site first appears prints 1 and 11 out of 25.
+        static unsigned post_shown;
+        if (g_post_n != post_shown) {
+            post_shown = g_post_n;
+            char buf[400];
+            int k = std::snprintf(buf, sizeof buf, "[lb_aicensus] CreateGameEvent stages posted:");
+            for (unsigned i = 0; i < g_post_n && k < (int)sizeof buf - 12; ++i)
+                k += std::snprintf(buf + k, sizeof buf - (size_t)k, " %X", g_post_seq[i]);
+            std::fprintf(stderr, "%s\n", buf);
+            k = std::snprintf(buf, sizeof buf, "[lb_aicensus] CreateGameEvent posted from:");
+            for (unsigned i = 0; i < g_post_site_n && k < (int)sizeof buf - 16; ++i)
+                k += std::snprintf(buf + k, sizeof buf - (size_t)k, " %08X x%u",
+                                   g_post_site[i].lr, g_post_site[i].n);
+            std::fprintf(stderr, "%s\n", buf);
+        }
+        static unsigned adv_shown;
+        if (g_adv_site_n != adv_shown) {
+            adv_shown = g_adv_site_n;
+            char buf[400];
+            int k = std::snprintf(buf, sizeof buf, "[lb_aicensus] CreateGameResultEvent posted from:");
+            for (unsigned i = 0; i < g_adv_site_n && k < (int)sizeof buf - 16; ++i)
+                k += std::snprintf(buf + k, sizeof buf - (size_t)k, " %08X x%u",
+                                   g_adv_site[i].lr, g_adv_site[i].n);
+            std::fprintf(stderr, "%s\n", buf);
+        }
+        // And which poster hands which stage -- the line that says whether the
+        // stage walk's own advancer is the one that goes quiet.
+        static unsigned post_ss_shown;
+        if (g_post_ss_n != post_ss_shown) {
+            post_ss_shown = g_post_ss_n;
+            for (unsigned i = 0; i < g_post_ss_n; ++i)
+                std::fprintf(stderr, "[lb_aicensus] CreateGameEvent stage %X posted at "
+                             "%08X x%u\n",
+                             g_post_ss[i].stage, g_post_ss[i].lr, g_post_ss[i].n);
+        }
+    }
+    // The producer itself: how many times the round's CreateGameResultEvent
+    // handler ran, how many of those moved the stage counter, and the last
+    // counter value it left behind. "22 stage events, 21 advances, last counter
+    // 0x15" with no further entry is the walk ending above this function, not
+    // inside it; an advance short of the stage events is the walk refused here.
+    std::fprintf(stderr, "[lb_aicensus] stage advancer since boot: entries x%u, advanced x%u, "
+                 "refused x%u, counter left at %X\n",
+                 g_adv_grand, g_adv_advanced, g_adv_refused, g_adv_final_stage);
+    // And the gate above it: the walk only continues when the level's loads have
+    // all landed. These two lines say which side of that the boot is on -- a
+    // countdown that never reaches zero is a different fault from a poll that
+    // runs and declines.
+    std::fprintf(stderr, "[lb_aicensus] level loads landed since boot: x%u, landings that took "
+                 "the count to zero x%u, count now %u\n",
+                 g_countdown_grand, g_countdown_zeroes, g_countdown_last);
+    // The other half of the count: the requests that RAISED it, and which of
+    // them ever landed. The arithmetic line is the check that the journal and
+    // the byte agree -- a journal claiming all complete with the byte at 1 is
+    // not evidence, and a mismatch here says so rather than the table below.
+    std::fprintf(stderr, "[lb_aicensus] sheet loads since boot: requests x%u (journal x%u, past "
+                 "the journal x%u), sheets made x%u, reads queued x%u; done callbacks ran: "
+                 "0x02036B8C x%u (x%u with no request of ours), 0x02036BC0 x%u "
+                 "(x%u with no request of ours); callbacks made for other functions x%u\n",
+                 g_sheetload_n + g_sheetload_over, g_sheetload_n, g_sheetload_over,
+                 g_sheet_made, g_read_queued, g_countdown_grand, g_countdown_unmatched,
+                 g_done2_grand, g_done2_unmatched, g_cb_made_other);
+    if (g_req_site_n || g_make_site_n) {
+        char buf[400];
+        int k = std::snprintf(buf, sizeof buf, "[lb_aicensus] the count was raised at:");
+        for (unsigned i = 0; i < g_req_site_n && k < (int)sizeof buf - 16; ++i)
+            k += std::snprintf(buf + k, sizeof buf - (size_t)k, " %08X x%u",
+                               g_req_site[i].lr, g_req_site[i].n);
+        std::fprintf(stderr, "%s\n", buf);
+        k = std::snprintf(buf, sizeof buf, "[lb_aicensus] those sheets were made from:");
+        for (unsigned i = 0; i < g_make_site_n && k < (int)sizeof buf - 16; ++i)
+            k += std::snprintf(buf + k, sizeof buf - (size_t)k, " %08X x%u",
+                               g_make_site[i].lr, g_make_site[i].n);
+        std::fprintf(stderr, "%s\n", buf);
+    }
+    // Who asked the slot allocator for a sheet slot, and how often the answer was
+    // a slot that already held one: the caller that raised the count first then
+    // skips both the callback and the sheet, and the count is left standing.
+    if (g_slot_site_n) {
+        char buf[400];
+        int k = std::snprintf(buf, sizeof buf, "[lb_aicensus] sheet slots asked from:");
+        for (unsigned i = 0; i < g_slot_site_n && k < (int)sizeof buf - 16; ++i)
+            k += std::snprintf(buf + k, sizeof buf - (size_t)k, " %08X x%u",
+                               g_slot_site[i].lr, g_slot_site[i].n);
+        std::fprintf(stderr, "%s -- asked x%u, answered holding a sheet already x%u\n",
+                     buf, g_slot_asked, g_slot_taken);
+    }
+    {
+        static bool said[kSheetLoadMax];
+        bool any = false;
+        for (unsigned i = 0; i < g_sheetload_n; ++i) {
+            if (g_sheetload[i].landed || said[i]) continue;
+            any = true; said[i] = true;
+            char nm[40];
+            std::snprintf(nm, sizeof nm, "%s", g_sheetload[i].name);
+            if (!nm[0] && lb_census_ptr(g_sheetload[i].sheet))
+                lb_census_name(g_sheetload[i].sheet + 0x90u, nm, sizeof nm);
+            std::fprintf(stderr, "[lb_aicensus] UNMATCHED sheet load #%u: raised at %08X, "
+                         "sheet %08X (kind %u, still loading %u, name \"%s\"), "
+                         "made from %08X, its read queued %s\n",
+                         g_sheetload[i].n, g_sheetload[i].lr_cb,
+                         g_sheetload[i].sheet, g_sheetload[i].kind,
+                         lb_census_ptr(g_sheetload[i].sheet)
+                             ? (unsigned)bus_read_u8(g_sheetload[i].sheet + 0x89u) : 0xFFFFu,
+                         nm, g_sheetload[i].lr_sheet,
+                         g_sheetload[i].sheet == 0u ? "never" : "yes");
+        }
+        const unsigned raised = g_sheetload_n + g_sheetload_over;
+        const unsigned landed = g_countdown_grand + g_done2_grand;
+        const unsigned now = (unsigned)bus_read_u8(kLoadCtlBlock + 0x0Au);
+        std::fprintf(stderr, "[lb_aicensus] the count, reconciled: promises made x%u, landings "
+                     "x%u, difference %d; block byte 0A now %u -> %s%s\n",
+                     raised, landed, (int)raised - (int)landed, now,
+                     (int)raised - (int)landed == (int)now
+                         ? "promises and landings account for the byte"
+                         : (g_mounted_leaks
+                                ? "an increment with no promise behind it -- the mounted pass raised "
+                                  "the count and skipped its callback"
+                                : "an increment with no promise behind it, and not the mounted pass "
+                                  "(build/lb_writes.py 0x02151F40 0xA lists every write site)"),
+                     any ? "" : " -- nothing unmatched in the journal");
+        std::fprintf(stderr, "[lb_aicensus] the mounted pass asked the allocator x%u time(s): %u of them "
+                     "were answered holding a sheet, so it skipped its callback%s\n",
+                     g_mounted_asks, g_mounted_leaks,
+                     g_mounted_leaks ? " -- that is the whole of the difference" : " (none stranded)");
+    }
+    std::fprintf(stderr, "[lb_aicensus] load-complete poll since boot: x%u (four-part test fails "
+                 "x%u, would post the result event x%u, would post the other x%u)\n",
+                 g_gate_poll_grand, g_gate_would_decline, g_gate_would_post, g_gate_would_other);
+    // The guard itself, which the poll is not the only caller of: the stage-0x15
+    // request runs the same test at 0x02035010 and pops without polling when it
+    // fails, so this line is where the four-army boot can be caught declining.
+    // Printed once -- the census dumps on a tick, and repeating the same
+    // evaluations every tick reads as new events when it is the same buffer.
+    static bool test_said = false;
+    std::fprintf(stderr, "[lb_aicensus] the load-ready test ran since boot: x%u (true x%u, "
+                 "false x%u)\n", g_test_grand, g_test_pass, g_test_fail);
+    if (!test_said && g_test_n) {
+        test_said = true;
+        for (unsigned i = 0; i < g_test_n; ++i)
+            std::fprintf(stderr, "[lb_aicensus]   test from %08X: bytes 02 %u 06 %u 07 %u 0A %u"
+                         " -> %s\n",
+                         (unsigned)g_test_log[i].lr, g_test_log[i].b2, g_test_log[i].b6,
+                         g_test_log[i].b7, g_test_log[i].bA, g_test_log[i].pass ? "true" : "false");
+    }
+    {
+        static unsigned adv_log_shown;
+        if (g_adv_log_n != adv_log_shown && g_adv_refused) {
+            adv_log_shown = g_adv_log_n;
+            for (unsigned i = (g_adv_log_n > 12u ? g_adv_log_n - 12u : 0u);
+                 i < g_adv_log_n; ++i)
+                std::fprintf(stderr, "[lb_aicensus] advancer on round %08X: counter %X -> %X, "
+                             "gate 15C %u 15D %u 15E %u, payload %08X, called from %08X -> %s\n",
+                             g_adv_log[i].round, g_adv_log[i].before, g_adv_log[i].after,
+                             g_adv_log[i].f15c, g_adv_log[i].f15d, g_adv_log[i].f15e,
+                             g_adv_log[i].payload, g_adv_log[i].lr,
+                             g_adv_log[i].after != g_adv_log[i].before ? "posted" : "REFUSED");
+        }
+    }
+    {
+        static unsigned cge_shown;
+        if (g_cge_site_n != cge_shown) {
+            cge_shown = g_cge_site_n;
+            char buf[400];
+            int k = std::snprintf(buf, sizeof buf, "[lb_aicensus] CreateGameEvent constructed from:");
+            for (unsigned i = 0; i < g_cge_site_n && k < (int)sizeof buf - 16; ++i)
+                k += std::snprintf(buf + k, sizeof buf - (size_t)k, " %08X x%u",
+                                   g_cge_site[i].lr, g_cge_site[i].n);
+            std::fprintf(stderr, "%s\n", buf);
+        }
+    }
+    // WHERE the state machine is entered from. Nothing in the image branches to
+    // it, so the answer is only in the guest's link register; one line of return
+    // addresses and counts, printed once when a new call site appears.
+    {
+        static unsigned site_shown;
+        if (g_aistate_site_n != site_shown) {
+            site_shown = g_aistate_site_n;
+            char buf[300];
+            int k = std::snprintf(buf, sizeof buf, "[lb_aicensus] state machine entered from:");
+            for (unsigned i = 0; i < g_aistate_site_n && k < (int)sizeof buf - 16; ++i)
+                k += std::snprintf(buf + k, sizeof buf - (size_t)k, " %08X x%u",
+                                   g_aistate_site[i].lr, g_aistate_site[i].n);
+            std::fprintf(stderr, "%s\n", buf);
+        }
+        static unsigned ev_shown;
+        if (g_aievent_site_n != ev_shown) {
+            ev_shown = g_aievent_site_n;
+            char buf[300];
+            int k = std::snprintf(buf, sizeof buf, "[lb_aicensus] AI event fired from:");
+            for (unsigned i = 0; i < g_aievent_site_n && k < (int)sizeof buf - 16; ++i)
+                k += std::snprintf(buf + k, sizeof buf - (size_t)k, " %08X x%u",
+                                   g_aievent_site[i].lr, g_aievent_site[i].n);
+            std::fprintf(stderr, "%s\n", buf);
+        }
+        static unsigned tr_shown;
+        if (g_taskreg_site_n != tr_shown) {
+            tr_shown = g_taskreg_site_n;
+            char buf[900];
+            int k = std::snprintf(buf, sizeof buf, "[lb_aicensus] task adds by caller:");
+            for (unsigned i = 0; i < g_taskreg_site_n && k < (int)sizeof buf - 24; ++i)
+                k += std::snprintf(buf + k, sizeof buf - (size_t)k, " from %08X fn %08X x%u",
+                                   g_taskreg_site[i].lr, g_taskreg_site[i].fn, g_taskreg_site[i].n);
+            std::fprintf(stderr, "%s\n", buf);
+        }
+    }
+    // The walk itself: which states the match went through, in order. Printed
+    // only when a new call has been seen, so the two boots can be read
+    // side by side -- the four-army one stops one state short of 0x17.
+    {
+        static unsigned seq_shown;
+        if (g_aistate_n != seq_shown) {
+            seq_shown = g_aistate_n;
+            char buf[400];
+            int k = std::snprintf(buf, sizeof buf, "[lb_aicensus] AI state machine states in order:");
+            for (unsigned i = 0; i < g_aistate_n && k < (int)sizeof buf - 8; ++i)
+                k += std::snprintf(buf + k, sizeof buf - (size_t)k, " %X", g_aistate_seq[i]);
+            std::fprintf(stderr, "%s\n", buf);
+        }
+    }
+
+    // And since the boot, printed only when a number moved.
+    static unsigned shown[kAiCensusOwners][kAiCensusKinds];
+    for (unsigned o = 0; o < kAiCensusOwners; ++o) {
+        bool moved = false;
+        for (unsigned kind = 0; kind < kAiCensusKinds; ++kind)
+            if (g_aiq_grand[o][kind] != shown[o][kind]) { moved = true; break; }
+        if (!moved) continue;
+        char buf[256];
+        int b = 0;
+        for (unsigned kind = 0; kind < kAiCensusKinds && b < (int)sizeof buf - 16; ++kind)
+            if (g_aiq_grand[o][kind]) {
+                shown[o][kind] = g_aiq_grand[o][kind];
+                b += std::snprintf(buf + b, sizeof buf - (size_t)b, " kind%u x%u",
+                                   kind, g_aiq_grand[o][kind]);
+            }
+        std::fprintf(stderr, "[lb_aicensus] owner %u build requests since boot:%s\n", o, buf);
+    }
+
     const uint32_t pool = bus_read_u32(kEntityPoolPtr);
-    if (!ram(pool)) return;
-    const uint32_t arr = bus_read_u32(pool + 8u);
-    const int32_t count = (int32_t)bus_read_u32(pool + 0xCu);
-    if (!ram(arr) || count <= 0 || count > 4096) return;
+    const uint32_t arr = ram(pool) ? bus_read_u32(pool + 8u) : 0u;
+    const int32_t count = ram(pool) ? (int32_t)bus_read_u32(pool + 0xCu) : 0;
+    const bool pool_ok = ram(arr) && count > 0 && count <= 4096;
+    if (!pool_ok)
+        std::fprintf(stderr, "[lb_aicensus] vb %u: entity pool %08X unusable, so no "
+                     "standing mines/bridges can be listed\n",
+                     (unsigned)bus_read_u32(kVBlankCounter), (unsigned)pool);
 
     // The map's own spots, once per map object.
     static uint32_t said_map = 0;
@@ -4100,48 +5991,88 @@ static void ai_census_tick(void) {
 
     // Each AI's planner caps. The AI list is [[0x02156974]+8]... per docs/444:
     // V = [0x0215697C], array [V+4], count [V+8], owner +0x24, planner [AI+0x4C].
+    //
+    // And the fields the phase driver and the masked think call actually read:
+    // [AI+0x31] (the driver's second gate), [AI+0x35] (its phase byte),
+    // [AI+0x36] (the id the think gate indexes the team pool by) and [AI+0]
+    // (what the driver's gate goes through). The team pool is read here the same
+    // way FUN_02086CA4 does, so the line shows what that lookup would answer
+    // even in a boot where the gate was never hooked.
+    const uint32_t tpool = bus_read_u32(kAiTeamPool);
+    const uint32_t tarr = ram(tpool) ? bus_read_u32(tpool + 8u) : 0u;
+    const int32_t tcount = ram(tpool) ? (int32_t)bus_read_u32(tpool + 0xCu) : -1;
+    {
+        char buf[240];
+        int k = std::snprintf(buf, sizeof buf, "[lb_aicensus] team pool %08X count %d array %08X:",
+                              (unsigned)tpool, (int)tcount, (unsigned)tarr);
+        for (int32_t i = 0; ram(tarr) && i < tcount && i < 8; ++i)
+            k += std::snprintf(buf + k, sizeof buf - (size_t)k, " [%d]%08X", (int)i,
+                               (unsigned)bus_read_u32(tarr + 4u * (uint32_t)i));
+        const uint32_t flag = bus_read_u32(kAiPhaseFlag);
+        std::fprintf(stderr, "%s ; driver flag %08X bytes %u/%u\n", buf, (unsigned)flag,
+                     ram(flag) ? (unsigned)bus_read_u8(flag) : 0u,
+                     ram(flag) ? (unsigned)bus_read_u8(flag + 1u) : 0u);
+    }
     const uint32_t V = bus_read_u32(0x0215697Cu);
     if (ram(V)) {
         const uint32_t ar = bus_read_u32(V + 4u);
         const int32_t n = (int32_t)bus_read_u32(V + 8u);
+        std::fprintf(stderr, "[lb_aicensus] vb %u: AI list %08X holds %d AI object(s)\n",
+                     (unsigned)bus_read_u32(kVBlankCounter), (unsigned)V, (int)n);
         for (int32_t i = 0; ram(ar) && i < n && i < 8; ++i) {
             const uint32_t ai = bus_read_u32(ar + 4u * (uint32_t)i);
-            const uint32_t pl = ram(ai) ? bus_read_u32(ai + 0x4Cu) : 0u;
+            if (!ram(ai)) continue;
+            const unsigned id = (unsigned)bus_read_u8(ai + 0x36u);
+            const uint32_t team = (ram(tarr) && id < 16u)
+                                      ? bus_read_u32(tarr + 4u * id) : 0u;
+            std::fprintf(stderr, "[lb_aicensus] vb %u AI %08X id[+0x36] %u owner[+0x24] %u "
+                         "flag[+0x31] %u phase[+0x35] %u link[+0] %08X -> team %08X\n",
+                         (unsigned)bus_read_u32(kVBlankCounter), (unsigned)ai, id,
+                         (unsigned)bus_read_u8(ai + 0x24u), (unsigned)bus_read_u8(ai + 0x31u),
+                         (unsigned)bus_read_u8(ai + 0x35u), (unsigned)bus_read_u32(ai),
+                         (unsigned)team);
+            const uint32_t pl = bus_read_u32(ai + 0x4Cu);
             if (!ram(pl)) continue;
-            std::fprintf(stderr, "[lb_aicensus] vb %u AI owner %u: mine want %u, "
+            std::fprintf(stderr, "[lb_aicensus] vb %u AI %08X owner %u: mine want %u, "
                          "bridge cap %u, failures %u\n",
-                         (unsigned)bus_read_u32(kVBlankCounter),
+                         (unsigned)bus_read_u32(kVBlankCounter), (unsigned)ai,
                          (unsigned)bus_read_u8(ai + 0x24u), (unsigned)bus_read_u8(pl + 0x34u),
                          (unsigned)bus_read_u8(pl + 0x68u), (unsigned)bus_read_u8(pl + 0x88u));
         }
+    } else {
+        std::fprintf(stderr, "[lb_aicensus] vb %u: no AI list at 0215697C\n",
+                     (unsigned)bus_read_u32(kVBlankCounter));
     }
 
-    unsigned mines[8] = {0}, mines_done[8] = {0}, bridges[8] = {0}, bridges_done[8] = {0};
-    for (int32_t i = 0; i < count; ++i) {
-        const uint32_t e = bus_read_u32(arr + (uint32_t)i * 4u);
-        if (!ram(e)) continue;
-        const uint8_t cat = entity_category(e);
-        if (cat != 9u && cat != 0x11u) continue;
-        const unsigned o = bus_read_u8(e + 0xE4u);
-        const bool done = bus_read_u8(e + 0x22Eu) == 100u;
-        if (o < 8u) {
-            if (cat == 9u) { ++mines[o]; mines_done[o] += done; }
-            else           { ++bridges[o]; bridges_done[o] += done; }
+    if (pool_ok) {
+        unsigned mines[8] = {0}, mines_done[8] = {0}, bridges[8] = {0}, bridges_done[8] = {0};
+        for (int32_t i = 0; i < count; ++i) {
+            const uint32_t e = bus_read_u32(arr + (uint32_t)i * 4u);
+            if (!ram(e)) continue;
+            const uint8_t cat = entity_category(e);
+            if (cat != 9u && cat != 0x11u) continue;
+            const unsigned o = bus_read_u8(e + 0xE4u);
+            const bool done = bus_read_u8(e + 0x22Eu) == 100u;
+            if (o < 8u) {
+                if (cat == 9u) { ++mines[o]; mines_done[o] += done; }
+                else           { ++bridges[o]; bridges_done[o] += done; }
+            }
+            std::fprintf(stderr, "[lb_aicensus]   owner %u %s px (%d,%d) %s\n", o,
+                         cat == 9u ? "mine  " : "bridge",
+                         (int)((int32_t)bus_read_u32(e + 0xECu) >> 12),
+                         (int)((int32_t)bus_read_u32(e + 0xF0u) >> 12),
+                         done ? "done" : "building");
         }
-        std::fprintf(stderr, "[lb_aicensus]   owner %u %s px (%d,%d) %s\n", o,
-                     cat == 9u ? "mine  " : "bridge",
-                     (int)((int32_t)bus_read_u32(e + 0xECu) >> 12),
-                     (int)((int32_t)bus_read_u32(e + 0xF0u) >> 12),
-                     done ? "done" : "building");
+        char line[200];
+        int k = std::snprintf(line, sizeof line, "[lb_aicensus] vb %u:",
+                              (unsigned)bus_read_u32(kVBlankCounter));
+        for (unsigned o = 0; o < 8u && k < (int)sizeof line - 48; ++o)
+            if (mines[o] || bridges[o])
+                k += std::snprintf(line + k, sizeof line - (size_t)k,
+                                   " owner%u mines %u(%u done) bridges %u(%u done);", o,
+                                   mines[o], mines_done[o], bridges[o], bridges_done[o]);
+        std::fprintf(stderr, "%s\n", line);
     }
-    char line[200];
-    int k = std::snprintf(line, sizeof line, "[lb_aicensus] vb %u:", (unsigned)bus_read_u32(kVBlankCounter));
-    for (unsigned o = 0; o < 8u && k < (int)sizeof line - 48; ++o)
-        if (mines[o] || bridges[o])
-            k += std::snprintf(line + k, sizeof line - (size_t)k,
-                               " owner%u mines %u(%u done) bridges %u(%u done);", o,
-                               mines[o], mines_done[o], bridges[o], bridges_done[o]);
-    std::fprintf(stderr, "%s\n", line);
     std::fflush(stderr);
 }
 
@@ -8186,6 +10117,25 @@ static bool list_rule_shipyard(uint32_t rec) {
            bus_read_u8(rec + 0x1Au) != 0u;
 }
 void ai_trainer_kind_override(void) {
+    // LB_AI_CENSUS: the AI choosing which building trains a unit. It is a
+    // decision the AI demonstrably makes in a match that plays (its units grow
+    // 3 -> 9 in the three-army control), so it is a clean liveness signal.
+    if (ai_census_every() > 0) {
+        ai_live_hit(kAiLiveTrainKind);
+        // Who asks the question, once each: the callers of this decision are the
+        // next rung up from the build request, and knowing them is what makes a
+        // "the AI never decides" match diagnosable at all.
+        static uint32_t lrs[8];
+        static int nl = 0;
+        bool seen = false;
+        for (int i = 0; i < nl; ++i) seen = seen || lrs[i] == g_cpu.R[14];
+        if (!seen && nl < 8) {
+            lrs[nl++] = g_cpu.R[14];
+            std::fprintf(stderr, "[lb_aicensus] train-kind asked by %08X (AI object %08X)\n",
+                         (unsigned)g_cpu.R[14], (unsigned)g_cpu.R[0]);
+            std::fflush(stderr);
+        }
+    }
     void (*original)(void) = lb_dispatch_original(0, kAiTrainerKind);
     const uint32_t holder = g_cpu.R[1];
     const uint32_t flags = guest_ptr(holder) ? bus_read_u32(holder + 4u) : 0u;   // the cartridge's [r1+4]
@@ -8338,6 +10288,20 @@ void ai_site_search_override(void) {
         }
     }
     if (original) original();
+    // LB_AI_CENSUS: which kinds the planner looks for a site for, and whether
+    // the cartridge found one. Pairs with the queue tally above: "asked for a
+    // site, got none" and "never asked at all" read differently here.
+    if (ai_census_every() > 0 && guest_ptr(ai)) {
+        ai_live_hit(kAiLiveSiteSearch);
+        static unsigned said = 0u;
+        if (said < 400u) {
+            ++said;
+            std::fprintf(stderr, "[lb_aicensus] site search: AI %08X owner %u kind %u -> %s\n",
+                         (unsigned)ai, (unsigned)bus_read_u8(ai), (unsigned)kind,
+                         g_cpu.R[0] ? "a site" : "NO site");
+            std::fflush(stderr);
+        }
+    }
 }
 
 // SG-0093 (docs/476): THE PLAYER'S TRAIN LIST FOLLOWS "TRAINED AT".
@@ -8750,6 +10714,7 @@ constexpr uint32_t kAiUpgradePick = 0x02092880u;   // thumb
 constexpr uint32_t kAiUpgradeLr2 = 0x020960EFu;   // FUN_02095FE4, the Tower II -> III call
 constexpr uint32_t kAiUpgradeLr1 = 0x0209616Bu;   // and the Tower I -> II call
 void ai_upgrade_pick_override(void) {
+    if (ai_census_every() > 0) ai_live_hit(kAiLiveUpgradePick);
     void (*original)(void) = lb_dispatch_original(0, kAiUpgradePick);
     const uint32_t lr = g_cpu.R[14];
     if ((lr == kAiUpgradeLr1 || lr == kAiUpgradeLr2) && (ai_extra_mask() & 1)) {
@@ -14057,6 +16022,153 @@ bool mext_ready() {
 int model_rec_count() { return mext_ready() ? kModelBase + kModelExtN : kModelBase; }
 int model_rec_alloc_limit() { return lb_setting_big_sprite_pool() ? model_rec_count() : kModelBase; }
 
+// THE LEVEL'S LOAD-COMPLETION RECORDS: TWELVE WORDS, AND FOUR ARMIES REGISTER
+// SIXTEEN (docs/478). Same shape as BR-0081, a different array.
+//
+// The level loader keeps its counters in one static block at 0x02151F40 -- +5
+// the loads still in, +0x30 the loads it has registered -- and the records of
+// those loads in the twelve words at 0x02152000, `block + 0xC0`. FUN_02036550
+// is a load landing: it reads +5 and stores the record at `array[[+5] - 1]`
+// (the str at 0x020366B8), so a level that registers n loads fills indices
+// n-1 down to 0. FUN_020366D8 runs when the last one lands and walks
+// `array[0 .. [block+0x30]-1]`, freeing each and clearing the entry: `r5` is
+// set to zero once before the loop, so the store at 0x02036708 writes 0 over
+// every record it has just freed (measured: 0x023F9540..0x023F957C all read
+// back zero once the walk is done).
+// Neither index is bounded. Two literal words (0x020366D4 in the landing
+// routine, 0x02036728 in the walk) are the only literal-pool words that hold the
+// array's address, and no literal names any word between 0x02152004 and
+// 0x0215202C. That is not the same as nothing else reaching the words: a static
+// scan (build/lb_imgxref.py range) finds base-plus-offset forms that could. The
+// claim rests on a runtime watch instead: over a three-army boot with the array
+// left where it is, the only instructions that saw a value that is not zero in
+// the twelve words were 0x020366B8 (write), 0x020366F8 and 0x02036700 (reads)
+// and 0x02036708 (write); every other reader read zero.
+//
+// n is four per army in the runs docs/478 records: 8 records for two armies, 12
+// for three, 16 for four (The Pond, the forest mine and The Divide at four
+// armies; Lost Lagoon, Dryside and The North Lands seat three, so 12). Four
+// armies is the most a match can hold -- the
+// setup's record has four seats, and the extra-opponent patch caps at three
+// computers -- so 16 is the count, and the thirteenth store lands on 0x02152034:
+// the field view's own global, named by 82 other literals. The mission-load
+// pump reads that global for its teardown, so it is handed the load record
+// instead of the view, and the record's +0x17C is read as a Battles::PtrArray:
+// the "count" is the buffer's address, and the removal loop shifts the game's
+// own code down over itself.
+//
+// The array moves the way the model records did: the two literals point at a
+// wider block in docs/412's zero run, claimed only while zero. What a record
+// holds, the order they are written in, the count and the level's reset all
+// stay as the cartridge has them; 0x02152000..0x0215202C simply stops being
+// used. Width: 16 is what four armies needs, and 32 is the same doubling
+// BR-0081 chose for the model records -- 128 bytes here, not 0x510 -- so a level
+// that registers more per army than any measured here is reported by the check
+// below rather than writing past it again.
+constexpr uint32_t kLoadArrLitDone = 0x020366D4u;    // FUN_02036550's array literal
+constexpr uint32_t kLoadArrLitSweep = 0x02036728u;   // FUN_020366D8's array literal
+constexpr uint32_t kLoadArrRom = 0x02152000u;        // the cartridge's twelve words
+constexpr int kLoadArrRomN = 12;
+constexpr uint32_t kLoadSweep = 0x020366D8u;         // arm: walk the records, free each
+constexpr uint32_t kLoadCounts = 0x02151F40u;        // the block: +5 in, +0x30 registered
+constexpr uint32_t kLoadArrExt = 0x023F9540u;        // 32 words, under the teal block
+constexpr int kLoadArrExtN = 32;
+
+uint32_t g_loadarr_at = kLoadArrRom;
+int g_loadarr_n = kLoadArrRomN;
+uint32_t g_loadarr_gen = ~0u;
+bool g_loadarr_moved = false, g_loadarr_owned = false;
+const bool g_loadarr_diag = std::getenv("LB_LOADARR_DIAG") != nullptr;
+
+// Point the level's twelve words at the extension, once a boot. Called from the
+// level's model-load pass at 0x02035C48, and measured there: over a whole
+// four-army boot the only writes to 0x02152000..0x0215202C afterwards come from
+// the game's own global initialiser at 0x020008C8 -- the loader's completion
+// store 0x020366B8 never lands there -- and the walk that frees the records
+// reads and zeroes only the moved words. So the base moves before this level's
+// first record lands, and no record is orphaned by it.
+bool loadarr_move() {
+    // Forensic aid, off by default: LB_LOADARR_OFF=1 leaves the twelve words
+    // where the cartridge put them, so the same binary can be run with the
+    // array too small and shown failing exactly as docs/478 describes.
+    static const bool off = std::getenv("LB_LOADARR_OFF") != nullptr;
+    if (off) {
+        if (g_loadarr_gen != g_boot_gen) {
+            g_loadarr_gen = g_boot_gen;
+            std::fprintf(stderr, "[lb_loadarr] LB_LOADARR_OFF: the level's %d records stay at "
+                         "0x%08X (docs/478)\n", kLoadArrRomN, kLoadArrRom);
+            std::fflush(stderr);
+        }
+        return false;
+    }
+    if (g_loadarr_gen == g_boot_gen) return g_loadarr_moved;
+    g_loadarr_gen = g_boot_gen;
+    if (g_loadarr_owned && bus_read_u32(kLoadArrLitDone) == kLoadArrExt &&
+        bus_read_u32(kLoadArrLitSweep) == kLoadArrExt) {
+        g_loadarr_moved = true;      // the level's second load in this boot
+        return true;
+    }
+    if (bus_read_u32(kLoadArrLitDone) != kLoadArrRom ||
+        bus_read_u32(kLoadArrLitSweep) != kLoadArrRom) {
+        std::fprintf(stderr, "[lb_loadarr] 0x%08X and 0x%08X do not both name 0x%08X: the "
+                     "level's %d records stay where they are (docs/478)\n",
+                     kLoadArrLitDone, kLoadArrLitSweep, kLoadArrRom, kLoadArrRomN);
+        std::fflush(stderr);
+        return false;
+    }
+    bool zero = true;
+    for (uint32_t a = kLoadArrExt; a < kLoadArrExt + 4u * kLoadArrExtN && zero; a += 4u)
+        zero = bus_read_u32(a) == 0u;
+    if (!zero && !g_loadarr_owned) {
+        std::fprintf(stderr, "[lb_loadarr] 0x%08X is in use: the level's %d records stay at "
+                     "0x%08X, so a fourth army writes past them (docs/478)\n",
+                     kLoadArrExt, kLoadArrRomN, kLoadArrRom);
+        std::fflush(stderr);
+        return false;
+    }
+    for (uint32_t a = kLoadArrExt; a < kLoadArrExt + 4u * kLoadArrExtN; a += 4u)
+        bus_write_u32(a, 0u);
+    bus_write_u32(kLoadArrLitDone, kLoadArrExt);
+    bus_write_u32(kLoadArrLitSweep, kLoadArrExt);
+    g_loadarr_at = kLoadArrExt;
+    g_loadarr_n = kLoadArrExtN;
+    g_loadarr_owned = true;
+    g_loadarr_moved = true;
+    if (g_loadarr_diag)
+        std::fprintf(stderr, "[lb_loadarr] the level's load-completion records: %d at 0x%08X "
+                     "moved to %d at 0x%08X\n", kLoadArrRomN, kLoadArrRom,
+                     kLoadArrExtN, kLoadArrExt);
+    std::fflush(stderr);
+    return true;
+}
+
+// FUN_020366D8 (arm): the walk over the records once the last load has landed.
+// Once a level, after every load has registered -- so it is where the level's
+// count can be held against the width the array has. The landing store indexes
+// by the count still in ([0x02151F40+5]), this walk by the count registered
+// ([0x02151F40+0x30]); a four-army level makes both 16 and the cartridge's
+// array holds 12, which is docs/478's fault. Anything over the width this port
+// installs is a level that needs a wider array, and saying so beats shifting
+// the game's own code down over itself again. The line is silent unless the
+// count is over the width; LB_LOADARR_DIAG=1 adds the census for every level
+// load.
+void load_sweep_observer(void) {
+    void (*original)(void) = lb_dispatch_original(0, kLoadSweep);
+    const uint32_t n = bus_read_u32(kLoadCounts + 0x30u);
+    if (g_loadarr_diag)
+        std::fprintf(stderr, "[lb_loadarr] level load: %u record(s), %d fit at 0x%08X\n",
+                     n, g_loadarr_n, g_loadarr_at);
+    if ((int)n > g_loadarr_n) {
+        static int said = 0;
+        if (said++ < 4)
+            std::fprintf(stderr, "[lb_loadarr] %u load records and only %d fit at 0x%08X: "
+                         "this array needs to be wider (docs/478)\n", n, g_loadarr_n,
+                         g_loadarr_at);
+        std::fflush(stderr);
+    }
+    if (original) original();
+}
+
 void model_alloc_override(void) {
     int r = -1;
     for (int k = 0; k < model_rec_alloc_limit() && r < 0; ++k)
@@ -14588,6 +16700,10 @@ const NdsDispatchEntry kOverrideTable[] = {
     /* ARM. BR-0053: a mountains unit's cell check takes no area. */
     {kCellCheck, 0u, cell_check_override, nullptr},        /* 0x02001938 */
     {kEbpLoaded, 0u, ebp_loaded_override, nullptr},        /* 0x02001EE0 */
+    /* ARM. Observer only (LB_AI_CENSUS): the game's callback-object factory. It
+       is where a level sheet request promises a completion -- the done callback
+       that counts 0x02151F40+0A down -- so it is the request half of that count. */
+    {kLoadCbMake, 0u, ai_load_cb_make_observer, nullptr},  /* 0x0200302C */
     /* ARM. MoveEntitiesCommand's factory: SG-0136, an AI squad sent to a Gold
        Brick (from FUN_0208FFF4 only) gets an AttackCommand instead, so it
        fells the trees in its way (setting). Otherwise the cartridge's
@@ -14597,6 +16713,19 @@ const NdsDispatchEntry kOverrideTable[] = {
        four divider round trips): with Native Game Logic, here (docs/479).
        Otherwise a pure tail call. */
     {kPosToCell, 1u, pos_to_cell_override, nullptr},       /* 0x020085A0 */
+    /* ARM. Observer only (LB_AI_CENSUS): the event post -- lock, append to the
+       manager's FIFO, unlock. Every event in the game goes through it, so this
+       is the boundary that separates "the round never made the next stage" from
+       "it made one and the queue kept it". */
+    {kEventPost, 0u, ai_event_post_observer, nullptr},     /* 0x020099E4 */
+    /* ARM. Observer only (LB_AI_CENSUS): the game's event drain -- it pops a
+       queued event, looks up that event type's registration chain and calls
+       every registration in it. The AI module's whole command stream arrives
+       through here. */
+    {kEventDrain, 0u, ai_event_drain_observer, nullptr},   /* 0x02009B30 */
+    /* ARM. Observer only (LB_AI_CENSUS): the CreateGameEvent constructor, to
+       name whoever starts a stage walk and how many walks a match starts. */
+    {kCgeCtor, 0u, ai_cge_ctor_observer, nullptr},         /* 0x02009F38 */
     /* ARM. The animation set of a new entity (from Task_View_Update): a custom
        unit drawn with a model, or with another unit's sheets, gets that kind's
        set (docs/492). Otherwise a pure tail call. */
@@ -14625,6 +16754,12 @@ const NdsDispatchEntry kOverrideTable[] = {
        sheet with Heroes Animate Independently (SG-0141, docs/510).
        Otherwise a pure tail call. */
     {kHeroPage, 0u, hero_page_override, nullptr},          /* 0x0202DE70 */
+    /* ARM. Observers only (LB_AI_CENSUS): the two sheet-table lookups that the
+       level's mounted-loader pass makes, each from one call site inside it. They
+       decide whether that pass raises the sheet count at all -- see
+       ai_mounted_pass_observer above (docs/478). */
+    {kMountedFind, 0u, ai_mounted_find_observer, nullptr},  /* 0x0202DE80 */
+    {kMountedFind2, 0u, ai_mounted_find2_observer, nullptr}, /* 0x0202DF64 */
     {kSprPageWrite, 0u, spr_page_write_override, nullptr}, /* 0x0202E014 */
     /* ARM. The queued sheet loads, once a frame: an extra hero's sheet that
        was loading when its next picture was asked for (SG-0141). Otherwise
@@ -14635,6 +16770,18 @@ const NdsDispatchEntry kOverrideTable[] = {
        + its index in the extension table) loads there (SG-0141). Otherwise
        a pure tail call. */
     {kSheetLoad, 0u, sheet_load_override, nullptr},        /* 0x02031764 */
+    /* ARM. Observer only (LB_AI_CENSUS): a sheet's data read being queued --
+       the step a level sheet request has to reach before anything can call its
+       done callback back. */
+    {kSheetReadGo, 0u, ai_sheet_read_observer, nullptr},   /* 0x02032090 */
+    /* ARM. Observer only (LB_AI_CENSUS): the sheet a request builds -- its name,
+       its kind and the callback it was handed, which is what names an
+       outstanding load. Also sees the port's own extra hero sheets. */
+    {kSheetMake, 0u, ai_sheet_make_observer, nullptr},     /* 0x0203266C */
+    /* ARM. Observer only (LB_AI_CENSUS): the level's mounted-loader pass -- the
+       one request path that raises the sheet count before it asks for a slot,
+       so a filled slot answer leaves the count standing. */
+    {kMountedPass, 0u, ai_mounted_pass_observer, nullptr},   /* 0x02035028 */
     /* ARM. The level's sheet loader: after it, the extra hero sheets
        (SG-0141). Otherwise a pure tail call. */
     {kSheetStep, 0u, sheet_step_override, nullptr},        /* 0x020353B4 */
@@ -14647,9 +16794,27 @@ const NdsDispatchEntry kOverrideTable[] = {
     /* ARM. The level loader ("Maps/" + name + ".map"): an observer that notes
        the map's name for the master server's log (docs/394). */
     {kMapLoad, 0u, map_load_observer, nullptr},            /* 0x02035FAC */
+    /* ARM. Observer only (LB_AI_CENSUS): the level loader's completion poll --
+       the four-part test on the counter block at 0x02151F40 that decides
+       whether the CreateGameEvent walk gets its next CreateGameResultEvent. */
+    {kLoadGatePoll, 0u, ai_load_gate_poll_observer, nullptr},    /* 0x020362B8 */
     /* ARM. The level's sprite teardown: also frees the extension table's
        sheets (docs/479). Otherwise a pure tail call. */
     {kSprTeardown, 0u, spr_teardown_override, nullptr},    /* 0x0203638C */
+    /* ARM. Observer only (LB_AI_CENSUS): the four-part load-ready test whose
+       verdict decides whether the poll above posts a result event. */
+    {kLoadReadyTest, 0u, ai_load_ready_test_observer, nullptr},   /* 0x02036424 */
+    /* ARM. The walk over the level's load-completion records once the last
+       load has landed: it is where the level's own count is held against the
+       width the array has (docs/478). Otherwise a pure tail call. */
+    {kLoadSweep, 0u, load_sweep_observer, nullptr},        /* 0x020366D8 */
+    /* ARM. Observer only (LB_AI_CENSUS): one level load landing -- it counts
+       the block's byte 0A down and runs the poll above at zero. */
+    {kSheetCountDown, 0u, ai_sheet_countdown_observer, nullptr},  /* 0x02036B8C */
+    /* ARM. Observer only (LB_AI_CENSUS): the other callback that counts that
+       byte down. Nothing branches to it -- its address is a word at 0x020353AC
+       -- so a hook at its own entry is the only way to see whether it ever runs. */
+    {kLoadDoneCb2, 0u, ai_sheet_done2_observer, nullptr},         /* 0x02036BC0 */
     /* ARM leaves. "Drawn as a billboard unit" / "drawn as a model": answered
        for the custom units the draw cloak takes (docs/492). Otherwise pure
        tail calls. */
@@ -14801,10 +16966,20 @@ const NdsDispatchEntry kOverrideTable[] = {
     /* ARM. A team's bricks: a Gold Brick's worth, else a pure tail call.
        docs/416. */
     {kTeamAddBricks, 0u, team_add_bricks_override, nullptr}, /* 0x020866E0 */
+    /* ARM. Observer only (LB_AI_CENSUS): the team an AI's id stands for --
+       FUN_02086CA4, what the thunk at 0x020875C8 tail calls, and the predicate
+       both the AI's phase driver (0x0208AC28) and its masked think call
+       (0x0208AD00) open with. Logged only for those two callers. */
+    {kAiTeamOfId, 0u, ai_team_gate_observer, nullptr},       /* 0x02086CA4 */
     /* ARM. Observer only (LB_AI_CENSUS): the mine-site finder's cell tests,
        from its one call (LR 0x02092C0D). Registered only with the variable.
        SG-0032 / docs/444. */
     {kAiMineScore, 0u, ai_mine_score_observer, nullptr},   /* 0x020881B0 */
+    /* ARM thunk (it tail-jumps to FUN_0208336C). Observer only, LB_AI_CENSUS:
+       the opening gate of the AI update pass -- if it answers 0, no AI's phase
+       driver runs that frame. Logged for the loop's own call only
+       (return address 0x0208B022). */
+    {kAiLoopGate, 0u, ai_loop_gate_observer, nullptr},     /* 0x0208834C */
     /* Substitutes the faction-aligned side at MATCH LOAD, before the
        music starts, so freeplay opens on the right calm/battle pair. */
     {kSetMusicSide, 1u, set_music_side_override, nullptr}, /* 0x02088980 */
@@ -14815,27 +16990,75 @@ const NdsDispatchEntry kOverrideTable[] = {
        the boot defaults take the remembered volumes. */
     {kSetSfxVol, 1u, set_sfx_volume_override, nullptr},    /* 0x02089898 */
     {kSetMusicVol, 1u, set_music_volume_override, nullptr}, /* 0x020898C4 */
+    /* ARM (NOT thumb -- the hook sat under the thumb flag and was never
+       dispatched, which is why "task adds" read 0 in a boot where the state
+       machine demonstrably reached state 0x17). Observer only (LB_AI_CENSUS):
+       the scheduler's add-a-task entry, reporting every caller with its return
+       address, to see whether the AI's update pass is ever installed. */
+    {kTaskRegFn, 0u, ai_task_reg_observer, nullptr},        /* 0x02089DE4 */
+    /* Thumb. Observers only (LB_AI_CENSUS): the AI's phase driver and its
+       masked think call. No BL in the image reaches the driver -- it is entered
+       indirectly -- but the think call has exactly its five calls, so counting
+       that one says whether a pass happened at all and which phase it took. */
+    {kAiPhaseDriver, 1u, ai_phase_driver_observer, nullptr},  /* 0x0208AC28 */
+    {kAiThinkFn, 1u, ai_think_observer, nullptr},             /* 0x0208AD00 */
     /* Thumb. SG-0115: the AI module's event handler; stage 4 of an online
        CreateGameEvent builds the computer player's AI in front of it;
        otherwise a pure tail call. (Not FUN_0208AF58: SG-0002's patch.)
        docs/495. */
     {kCpuoAiEvent, 1u, cpuo_ai_event_override, nullptr},   /* 0x0208AF38 */
+    /* Thumb. Observer only (LB_AI_CENSUS): the AI module's state machine -- the
+       three cases that make the AI objects and, in state 0x17, the one that
+       installs the update pass the whole AI runs on. */
+    {kAiStartFn, 1u, ai_start_observer, nullptr},          /* 0x0208AF58 */
+    /* Thumb. Observer only (LB_AI_CENSUS): the AI update pass -- the only
+       branch site to the phase driver in the image, and the rung that decides
+       per AI whether a think pass happens at all. */
+    {kAiUpdateLoop, 1u, ai_update_loop_observer, nullptr}, /* 0x0208B01C */
     /* Thumb. BR-0069: the building the AI trains a unit in, by the player's
        rule where the two differ (never for a stock record), or a custom
        unit's trained_at (SG-0093, docs/476); otherwise a pure tail call.
        docs/472. */
+    /* Thumb. Observer only (LB_AI_CENSUS): the AI's unit-production pass. */
+    {kAiAskAddr[5], 1u, ai_train_pass_observer, nullptr},  /* 0x0208C204 */
     {kAiTrainerKind, 1u, ai_trainer_kind_override, nullptr}, /* 0x0208C500 */
-    {kAiSiteSearch, 1u, ai_site_search_override, nullptr},   /* 0x02093AF8, docs/508 */
+    /* Thumb. Observer only (LB_AI_CENSUS): the AI asking which building trains
+       a unit -- one rung up from the build request, named by the return address
+       of a real request in a match that plays. */
+    {kAiAskAddr[0], 1u, ai_train_ask_observer, nullptr},   /* 0x0208C564 */
     /* Thumb. BR-0070: the tower-upgrade pick, from FUN_02095FE4 only, leaves
        out towers already upgrading (setting); then a pure tail call.
-       docs/472. */
+       docs/472.
+       MOVED 2026-12-10: this sat AFTER the 0x02093AF8 entry, one inversion in a
+       table runtime_arm.cpp binary-searches. Per the note above the table, that
+       does not merely misplace one line -- it hides others, with no log line.
+       Measured: build/lb_sortcheck.py replays the search and reports both this
+       override and ai_site_search_override (0x02093AF8) unreachable at HEAD, and
+       the LB_AI_CENSUS counters for those two functions read zero in every match
+       measured, including matches that otherwise play fine. */
     {kAiUpgradePick, 1u, ai_upgrade_pick_override, nullptr}, /* 0x02092880 */
+    {kAiSiteSearch, 1u, ai_site_search_override, nullptr},   /* 0x02093AF8, docs/508 */
+    /* Thumb. Observers only, registered with LB_AI_CENSUS: the requesters one
+       rung up from the queue call, each named by the return address of a real
+       request in a match that plays. */
+    {kAiAskAddr[6], 1u, ai_ask10_pass_observer, nullptr},  /* 0x020944A4 */
+    {kAiAskAddr[1], 1u, ai_ask_kind10_observer, nullptr},  /* 0x02094BDC */
+    {kAiAskAddr[7], 1u, ai_ask13_pass_observer, nullptr},  /* 0x0209526C */
+    {kAiAskAddr[8], 1u, ai_ask1112_pass_observer, nullptr},/* 0x0209552C */
+    {kAiAskAddr[2], 1u, ai_ask_kind11_observer, nullptr},  /* 0x02095588 */
+    {kAiAskAddr[3], 1u, ai_ask_kind12_observer, nullptr},  /* 0x02095A00 */
+    {kAiAskAddr[4], 1u, ai_ask_kind13_observer, nullptr},  /* 0x02095E50 */
     /* Thumb. Observer only (LB_AI_CENSUS): the AI's mine and bridge build
        requests. Registered only with the variable. SG-0032 / docs/444. */
     {kAiQueueBuild, 1u, ai_queue_build_observer, nullptr}, /* 0x02097374 */
     /* Thumb. FogMap_FillCircle: with Native Game Logic, filled here
        (docs/479). Otherwise a pure tail call. */
     {kFogCircle, 1u, fog_circle_override, nullptr},        /* 0x020A16B4 */
+    /* Thumb. Observer only (LB_AI_CENSUS): the round's handler for a
+       CreateGameResultEvent, which is the only place in the image that moves
+       the CreateGameEvent stage counter -- and therefore the producer of every
+       stage after the first. */
+    {kCgeStageAdvancer, 1u, ai_cge_advancer_observer, nullptr},  /* 0x020A1B34 */
     /* Thumb. The match setup's step: with Start Position set (Free Play,
        offline), stage 3's deal of the starts is rearranged after it returns
        (SG-0081, docs/483). Otherwise a pure tail call. */
@@ -14978,6 +17201,10 @@ const NdsDispatchEntry kOverrideTable[] = {
        list's two sites. docs/429. */
     {kPtrAppend, 0u, ptr_append_override, nullptr},        /* 0x020EEEB0 */
     {kSplitArray, 0u, split_array_shadow, nullptr},        /* 0x020EF1E0 */
+    /* ARM. Observer only (LB_AI_CENSUS), the drain's two pop sites only
+       (lr 0x02009C14 / 0x02009C9C): the list pop that hands the drain its next
+       queued event. Filtered by return address because 18 sites call it. */
+    {kEventPop, 0u, ai_event_pop_observer, nullptr},       /* 0x020F151C */
     /* ARM. Steady pacing: NitroMain's two clock reads count VBlanks; every
        other call runs the cartridge's clock. docs/351. */
     {kGetMs, 0u, get_ms_override, nullptr},                /* 0x020F2648 */
@@ -15069,8 +17296,14 @@ static_assert(kRosterBuild < kPassability && kPassability < kOccLayers && kOccLa
               kCastSpell < kTileGather &&
               kTileGather < kMovePickDest && kMovePickDest < kAssistCmdExec &&
               kMovePickDest < kCpuoTurnRelease && kCpuoTurnRelease < kAssistCmdExec &&
-              kSetMusicVol < kCpuoAiEvent && kCpuoAiEvent < kAiTrainerKind &&
-              kAssistCmdExec < kTeamAddBricks && kTeamAddBricks < kAiMineScore && kAiMineScore < kSetMusicSide &&
+              kSetMusicVol < kTaskRegFn && kTaskRegFn < kAiPhaseDriver &&
+              kAiPhaseDriver < kAiThinkFn &&
+              kAiThinkFn < kCpuoAiEvent && kCpuoAiEvent < kAiStartFn &&
+              kAiStartFn < kAiUpdateLoop &&
+              kAiUpdateLoop < kAiTrainerKind &&
+              kAssistCmdExec < kTeamAddBricks && kTeamAddBricks < kAiTeamOfId &&
+              kAiTeamOfId < kAiMineScore && kAiMineScore < kAiLoopGate &&
+              kAiLoopGate < kSetMusicSide &&
               kSetMusicSide < kEntitySound && kEntitySound < kAiTrainerKind &&
               kAiTrainerKind < kAiUpgradePick && kAiUpgradePick < kAiQueueBuild &&
               kSetMusicSide < kAiQueueBuild && kAiQueueBuild < kFogCircle && kFogCircle < kStartDeal && kStartDeal < kFillWindow && kFillWindow < kMapParse &&
@@ -16089,6 +18322,96 @@ static int spr_ext_index(uint32_t sheet) {
     return -1;
 }
 
+// DIAGNOSTIC (docs/478): what the slot allocator answered, and whether the slot
+// it handed back already held a sheet. The level's request sites ask in two
+// different orders, and only one of them can strand the count:
+//
+//   the seven inside FUN_0x020353B4 (raising at 0x0203559C, 0x02035668,
+//   0x02035738, 0x020358A8, 0x0203595C, 0x02035B18, 0x02035B80 -- found with
+//   build/lb_writes.py; the task brief named only the last two):
+//     02035574 bl  #0x202dd18                             ; ask the slot FIRST
+//     0203557C ldr r0,[sl] / cmp r0,#0 / bne #0x20355d8   ; filled: nothing done,
+//                                                        ;   and nothing was raised
+//     0203559C strb r2,[r6,#0xa]                          ; empty: raise, and the
+//     020355B4 bl  #0x200302c                             ;   callback follows
+//   and the one inside FUN_0x02035028, the mounted loader's pass:
+//     020351EC strb r0,[r4,#0xa]                          ; raise FIRST
+//     020352AC bl  #0x202dd18                             ; then ask the slot
+//     020352B4 ldr r0,[sl] / cmp r0,#0 / 020352BC bne #0x2035304
+//                                                        ; filled: no callback and
+//                                                        ;   no sheet -- the +1 of
+//                                                        ;   020351EC stands for good
+//
+// Observed four-army (build/logs/probe-sheet4d.log, sheet4e.log): the pass's ask
+// came from 0x020352B0 and was answered 0x022447C0 -- which is kSprMgr's word +4,
+// i.e. slot 0 of the manager's own table -- and that slot already held a sheet, so
+// the pass branched at 0x020352BC and left the count at 51 with 50 promises made.
+// 0x022447C0 is exactly what the BR-0079 branch below hands back when the sheet
+// object heap is short, and the log shows the two lines adjacent: the BR-0079
+// message for the kind-4 sheet, then this ask. With LB_BIG_SPRITE_POOL=0 (the pool
+// machinery off, so BR-0079 never runs) the pass's own lookup answers "mounted"
+// for all four items, nothing is raised, and the same four-army boot reaches 0.
+// Host-side reads only; the count is printed as the guest's next instruction would
+// see it.
+static void spr_slot_census(uint32_t lr, bool bridged) {
+    if (ai_census_every() <= 0) return;
+    const uint32_t slot = g_cpu.R[0];
+    const uint32_t held = lb_census_ptr(slot) ? bus_read_u32(slot) : 0u;
+    ++g_slot_asked;
+    ai_site_tally(g_slot_site, g_slot_site_n, 12u, lr);
+    if (held != 0u) ++g_slot_taken;
+    // The mounted pass's own ask is the one that can strand the count, so it is
+    // printed even when the bounded log is already full. Filled answers from the
+    // other sites are printed only while the budget lasts -- they are normal
+    // there, since those sites ask first and raise only if the answer is empty.
+    static unsigned n = 0;
+    const bool mounted = (lr & ~1u) == 0x020352B0u;   // bl #0x202dd18 at 0x020352AC
+    if (mounted) ++g_mounted_asks;
+    if (mounted && held != 0u) ++g_mounted_leaks;     // it raised before it asked
+    if (n++ < 48u || mounted) {
+        const uint32_t mgr = guest_ptr(kSprMgr) ? bus_read_u32(kSprMgr) : 0u;
+        // The pass's sheet is built by the guest (0x020352F4 -> FUN_0204CDA8), so
+        // its answer is only safe while a sheet object is free. Host-side walk.
+        const uint32_t hp0 = mounted ? spr_pool_heap(0) : 0u;
+        const int free_objs = mounted ? (hp0 ? spr_pool_free(hp0, nullptr) : -1) : -1;
+        char cls[160];
+        if (slot == kSprOverflow) {
+            std::snprintf(cls, sizeof cls, "(still the overflow word%s)",
+                          bridged ? "" : " -- the guest's own answer");
+        } else if (mgr && slot == mgr + 4u) {
+            std::snprintf(cls, sizeof cls,
+                          "(slot 0 of the table at %08X%s)", (unsigned)mgr,
+                          bridged ? " -- this file's BR-0079 share answer"
+                                  : " -- the guest's own lookup answer");
+        } else if (slot >= kSprExt && slot < kSprExt + 4u * kSprExtMax) {
+            std::snprintf(cls, sizeof cls, mounted
+                          ? "(an empty extension slot, which is what this pass needs)"
+                          : "(an extension slot of this port's)");
+        } else {
+            std::snprintf(cls, sizeof cls, "(another slot)");
+        }
+        char tail[200];
+        int k = 0;
+        k += std::snprintf(tail + k, sizeof tail - (size_t)k, "%s",
+                           held ? (mounted ? " -- a sheet is already there, so the pass skips its "
+                                           "callback: the +1 it made first stands"
+                                           : " -- this site asks before it raises, so nothing happens")
+                                : (mounted ? " -- empty, so the pass installs its callback and builds "
+                                           "its sheet in this slot" : ""));
+        if (mounted && k > 0 && k < (int)sizeof tail - 8)
+            k += std::snprintf(tail + k, sizeof tail - (size_t)k,
+                               " (heap 0: %d sheet object(s) free for that sheet)", free_objs);
+        std::fprintf(stderr, "[lb_aicensus] a sheet slot was asked from %08X%s (kind %u): answered "
+                     "%08X %s, which holds sheet %08X (loading %u); count 02151F40+0A now %u, "
+                     "requests made so far x%u%s\n",
+                     (unsigned)(lr & ~1u), mounted ? " (the mounted pass)" : "",
+                     g_sprslot_kind, (unsigned)slot, cls,
+                     (unsigned)held, held ? (unsigned)bus_read_u8(held + 0x89u) : 0u,
+                     (unsigned)bus_read_u8(kLoadCtlBlock + 0x0Au), g_sheetload_n, tail);
+    }
+    std::fflush(stderr);
+}
+
 void spr_slot_alloc_override(void) {
     void (*original)(void) = lb_dispatch_original(0, kSprSlotAlloc);
     CallWrap& w = g_wrap_sprslot;
@@ -16114,12 +18437,44 @@ void spr_slot_alloc_override(void) {
             const uint32_t heap = spr_pool_heap(0);
             const int free_objs = heap ? spr_pool_free(heap, nullptr) : -1;
             const uint32_t mgr = bus_read_u32(kSprMgr);
-            if (free_objs >= 0 && free_objs < 4 && guest_ptr(mgr) && bus_read_u32(mgr + 4u) != 0u) {
+            const bool filled0 = guest_ptr(mgr) && bus_read_u32(mgr + 4u) != 0u;
+            // THE FIX (docs/478): the mounted loader's pass must never be answered
+            // with a slot that already holds a sheet. It is the one caller that
+            // raises the loading count BEFORE it asks (strb at 0x020351EC, then
+            // bl #0x202dd18 at 0x020352AC), and a filled answer branches at
+            // 0x020352BC past both its callback (0x020352E0) and its sheet
+            // (0x020352F4) -- the +1 then has no landing to count it down, the
+            // level's load-ready test fails, and the stage walk stops at 0x15.
+            // The allocator's five other call sites (0x02035574, 0x02035640,
+            // 0x02035710, 0x02035880, 0x02035934) ask first and raise only on an
+            // empty answer, so a filled slot there simply means "nothing to do";
+            // their behaviour is left exactly as it was.
+            //
+            // What the pass needs is what the cartridge's own allocator returns
+            // when a band slot exists: an EMPTY slot (0x0202DE10 claims one and
+            // returns base + 4 + 4*slot). An extension slot is that. The stock
+            // overflow word 0x02151DDC cannot serve here -- while the extension
+            // table is live this file keeps kSprExt - 4 in it (spr_ext_go_live,
+            // the flag for the patched billboard read), so [0x02151DDC] reads
+            // non-zero: the pass would skip its callback AND adopt a pointer that
+            // is not a sheet. Nothing in the image reads that word except the
+            // allocator's own failure return (build/lb_lituse.py 0x02151DDC).
+            const bool mounted = (w.lr & ~1u) == 0x020352B0u;
+            // The pass's answer still costs a sheet object: the guest builds the
+            // sheet at 0x020352F4 -> FUN_0204CDA8, which it never checks -- a null
+            // object builds at address 0, over the ITCM, which is BR-0079's
+            // original crash. With no object free there is no answer that both
+            // drains the count and cannot crash, so the share is kept for that one
+            // case and said out loud rather than taken silently.
+            if (filled0 && free_objs >= 0 && free_objs < 4 && (!mounted || free_objs == 0)) {
                 std::fprintf(stderr, "[lb_sprpool] BR-0079: sheet \"%s\" (kind %u) found no slot and only %d sheet "
-                             "object(s) are free: it shares slot 0's sheet\n", g_sprslot_name, g_sprslot_kind,
-                             free_objs);
+                             "object(s) are free: it shares slot 0's sheet%s\n", g_sprslot_name, g_sprslot_kind,
+                             free_objs,
+                             mounted ? " (no sheet object left for the mounted pass: its raise will stand "
+                                       "with no load behind it)" : "");
                 std::fflush(stderr);
                 g_cpu.R[0] = mgr + 4u;
+                spr_slot_census(w.lr, true);
                 wrap_finish(w);
                 return;
             }
@@ -16133,15 +18488,20 @@ void spr_slot_alloc_override(void) {
             }
             if (idx >= 0) g_cpu.R[0] = kSprExt + 4u * (uint32_t)idx;
         }
+        spr_slot_census(w.lr, false);
         wrap_finish(w);
         return;
     }
-    if (!lb_setting_big_sprite_pool()) {
-        if (original) original();
-        return;
-    }
+    // The sheet it is being asked for: r1 the kind, r2 the file name. Captured in
+    // both branches so the census can name it with the pool feature off too.
     g_sprslot_kind = g_cpu.R[1];
     spr_string(g_cpu.R[2], g_sprslot_name, sizeof g_sprslot_name);
+    if (!lb_setting_big_sprite_pool()) {
+        const uint32_t lr = g_cpu.R[14];
+        if (original) original();
+        spr_slot_census(lr, false);   // r0 is what the guest's own code left there
+        return;
+    }
     // Two stack arguments (the army, the per-army flag): carried below the
     // stack pointer the call is given.
     const uint32_t a5 = bus_read_u32(g_cpu.R[13]), a6 = bus_read_u32(g_cpu.R[13] + 4u);
@@ -17291,6 +19651,7 @@ void hop_start(HopCloak& c, uint32_t target) {
 // record and its model and animation load (asset + ".nsbmd"/".nsbca").
 void model_load_override(void) {
     void (*original)(void) = lb_dispatch_original(0, kModelLoad);
+    loadarr_move();      // this pass is what registers the level's loads (docs/478)
     HopCloak& c = g_hop_models;
     if (c.active) { hop_continue(c, original); return; }
     c.n = 0;
@@ -25902,6 +28263,7 @@ extern "C" void cpuo_set_local_override(void) {
 // FUN_0208AF38 (Thumb): the AI module's event handler. Stage 4 of an online
 // CreateGameEvent builds the seat's computer player in front of it.
 extern "C" void cpuo_ai_event_override(void) {
+    if (ai_census_every() > 0) { ai_live_hit(kAiLiveAiEvent); ai_event_probe(); }
     void (*original)(void) = lb_dispatch_original(0, kCpuoAiEvent);
     CpuoChain& c = g_cpuo_make;
     if (c.active) {
@@ -28114,7 +30476,9 @@ extern "C" void lsw2_register_dispatch_overrides(const char* rom_sha1) {
                          a == kSplitArray || a == kListFind ||
                          a == kU16IsSet || a == kFAdd || a == kFMul ||
                          a == kFSub)) continue;
-        if (a == kAiQueueBuild && !std::getenv("LB_AI_CENSUS")) continue;   // kAiMineScore: SG-0032, always
+        // The census's own hooks: kAiMineScore is SG-0032 and always registered;
+        // the queue call and the requesters above exist only for the census.
+        if (ai_census_only_addr(a) && !std::getenv("LB_AI_CENSUS")) continue;
         bool skipped = false;
         for (const char* p = skip; p && *p && !skipped;) {
             char* end = nullptr;
